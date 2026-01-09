@@ -89,12 +89,21 @@ echo "✓ Created Info.plist"
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 echo "✓ Created PkgInfo"
 
-# Copy icon if exists
+# Copy app icon if exists
 if [ -f "$SCRIPT_DIR/Resources/AppIcon.icns" ]; then
     cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
     # Add icon reference to Info.plist
     /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
     echo "✓ Copied app icon"
+fi
+
+# Copy menu bar icon if exists
+if [ -f "$SCRIPT_DIR/Resources/MenuBarIcon.png" ]; then
+    cp "$SCRIPT_DIR/Resources/MenuBarIcon.png" "$APP_BUNDLE/Contents/Resources/"
+    if [ -f "$SCRIPT_DIR/Resources/MenuBarIcon@2x.png" ]; then
+        cp "$SCRIPT_DIR/Resources/MenuBarIcon@2x.png" "$APP_BUNDLE/Contents/Resources/"
+    fi
+    echo "✓ Copied menu bar icon"
 fi
 
 # Code sign if identity is available

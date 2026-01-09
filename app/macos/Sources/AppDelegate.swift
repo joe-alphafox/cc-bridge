@@ -52,7 +52,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "network", accessibilityDescription: "CC-Bridge")
+            button.image = loadMenuBarIcon()
             button.image?.isTemplate = true
         }
 
@@ -136,13 +136,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if running {
             statusMenuItem.title = "Status: Running"
             toggleMenuItem.title = "Stop Server"
-            statusItem.button?.image = NSImage(systemSymbolName: "network.badge.shield.half.filled", accessibilityDescription: "CC-Bridge Running")
         } else {
             statusMenuItem.title = "Status: Stopped"
             toggleMenuItem.title = "Start Server"
-            statusItem.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "CC-Bridge")
         }
+        // Icon stays the same, just updates status text
+        statusItem.button?.image = loadMenuBarIcon()
         statusItem.button?.image?.isTemplate = true
+    }
+
+    private func loadMenuBarIcon() -> NSImage? {
+        // Try to load from bundle resources
+        if let image = Bundle.main.image(forResource: "MenuBarIcon") {
+            image.isTemplate = true
+            return image
+        }
+        // Fallback to SF Symbol
+        return NSImage(systemSymbolName: "network", accessibilityDescription: "CC-Bridge")
     }
 
     // MARK: - Actions
