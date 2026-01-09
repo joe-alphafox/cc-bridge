@@ -242,13 +242,21 @@ curl -N http://localhost:8321/v1/messages \
 
 | Parameter | Supported | Notes |
 |-----------|-----------|-------|
-| `model` | Yes | Required |
-| `messages` | Yes | Required, including vision (images) |
-| `system` | Yes | System prompt |
-| `max_tokens` | Yes | Uses CLI defaults if not specified |
-| `temperature` | Yes | 0.0 to 1.0 |
-| `stream` | Yes | SSE streaming |
-| `tools` | Yes | Emulated via prompt engineering |
+| `model` | ✅ | Required |
+| `messages` | ✅ | Required, including vision (images) and documents (PDF) |
+| `system` | ✅ | System prompt |
+| `stream` | ✅ | SSE streaming |
+| `tools` | ✅ | Emulated via prompt engineering |
+| `tool_choice` | ✅ | `auto`, `any`, `tool` - enforced via JSON schema |
+| `output_format` | ✅ | JSON schema for structured output |
+| `thinking` | ✅ Simulated | Works via prompt engineering |
+| `max_tokens` | ⚠️ | Accepted but ignored (CLI limitation) |
+| `temperature` | ⚠️ | Accepted but ignored (CLI limitation) |
+| `top_p` | ⚠️ | Accepted but ignored (CLI limitation) |
+| `top_k` | ⚠️ | Accepted but ignored (CLI limitation) |
+| `stop_sequences` | ⚠️ | Accepted but ignored (CLI limitation) |
+
+**Note:** Sampling parameters (temperature, top_p, top_k, max_tokens, stop_sequences) are accepted for SDK compatibility but have no effect because the Claude CLI doesn't expose these flags. Claude uses its default sampling behavior.
 
 ### Vision Support
 
@@ -275,6 +283,54 @@ CC-Bridge supports sending images via the standard Anthropic API format:
 ```
 
 Images are automatically extracted to temporary files and processed by the CLI's Read tool. Both base64-encoded images and URL images are supported.
+
+### Document Support (PDF)
+
+CC-Bridge supports PDF documents via the standard Anthropic API format:
+
+```json
+{
+  "model": "claude-sonnet-4-20250514",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Summarize this document"},
+      {
+        "type": "document",
+        "source": {
+          "type": "base64",
+          "media_type": "application/pdf",
+          "data": "JVBERi0xLjQK..."
+        }
+      }
+    ]
+  }]
+}
+```
+
+### Structured Output
+
+Request JSON-formatted responses using the `output_format` parameter:
+
+```python
+message = client.messages.create(
+    model="claude-sonnet-4-20250514",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Extract name and email from: John Smith, john@example.com"}],
+    output_format={
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "email": {"type": "string"}
+            },
+            "required": ["name", "email"]
+        }
+    }
+)
+# Returns: {"name": "John Smith", "email": "john@example.com"}
+```
 
 ### Endpoints
 

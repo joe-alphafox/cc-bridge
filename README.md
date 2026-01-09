@@ -274,7 +274,7 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Extended thinking | ⚠️ Simulated | Works via `<thinking>` prompt engineering |
+| Extended thinking | ✅ Simulated | Works via `<thinking>` prompt engineering |
 | `bash_20250124` | ✅ Supported | Maps to CLI Bash tool |
 | `text_editor_20250124` | ✅ Supported | Maps to CLI Edit tool |
 | Computer use (mouse/keyboard) | ❌ | Requires `anthropic-beta` header |
@@ -285,8 +285,8 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Reason |
 |---------|--------|--------|
-| Native thinking tokens | ⚠️ | CLI blocks beta headers (simulated instead) |
-| Precise token counting | ⚠️ | Usage is estimated from CLI output |
+| Native thinking tokens | ✅ Simulated | CLI blocks beta headers, simulated via prompt engineering |
+| Precise token counting | ⚠️ Estimated | Usage is estimated from CLI output |
 | Beta headers | ❌ | CLI blocks custom `anthropic-beta` headers |
 
 ---
