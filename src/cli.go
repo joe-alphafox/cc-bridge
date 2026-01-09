@@ -38,12 +38,9 @@ func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 }
 
 // executeCLI runs the claude CLI and returns the response
-func executeCLI(req AnthropicRequest) (*CLIResponse, error) {
+func executeCLI(req AnthropicRequest, prompt string, imageDirs []string) (*CLIResponse, error) {
 	// Build command arguments
-	args := buildCLIArgs(req, false)
-
-	// Build prompt from messages
-	prompt := buildPrompt(req.Messages)
+	args := buildCLIArgs(req, false, imageDirs)
 
 	// Create context with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), CLITimeout)

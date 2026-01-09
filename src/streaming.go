@@ -32,7 +32,7 @@ type CLIResultEvent struct {
 }
 
 // handleStreamingRequest handles streaming SSE responses
-func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest) {
+func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt string, imageDirs []string) {
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -46,8 +46,7 @@ func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest) {
 	}
 
 	// Build command arguments for streaming
-	args := buildCLIArgs(req, true)
-	prompt := buildPrompt(req.Messages)
+	args := buildCLIArgs(req, true, imageDirs)
 
 	// Create context with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), CLITimeout)

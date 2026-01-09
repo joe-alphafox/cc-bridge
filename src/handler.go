@@ -43,14 +43,35 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Create vision context for image handling
+	visionCtx := NewVisionContext()
+	defer visionCtx.Cleanup()
+
+	// Process messages for images (extracts base64 to temp files)
+	processedMessages, err := visionCtx.ProcessMessages(req.Messages)
+	if err != nil {
+		debugLog("Vision processing error: %v", err)
+		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "Failed to process images: "+err.Error())
+		return
+	}
+
+	// Get image directories for CLI permissions
+	imageDirs := visionCtx.GetImageDirs()
+	if visionCtx.HasImages() {
+		debugLog("Processed %d images, temp dir: %s", len(visionCtx.Images), visionCtx.TempDir)
+	}
+
+	// Build prompt from processed messages
+	prompt := buildPrompt(processedMessages)
+
 	// Route to streaming or non-streaming handler
 	if req.Stream {
-		handleStreamingRequest(w, req)
+		handleStreamingRequest(w, req, prompt, imageDirs)
 		return
 	}
 
 	// Execute CLI
-	cliResp, err := executeCLI(req)
+	cliResp, err := executeCLI(req, prompt, imageDirs)
 	if err != nil {
 		debugLog("CLI error: %v", err)
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", err.Error())

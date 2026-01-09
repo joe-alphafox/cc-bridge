@@ -238,8 +238,8 @@ make test-integration
 | System prompts | ✅ |
 | Temperature | ✅ |
 | Max tokens | ✅ |
-| Tool use | Partial |
-| Vision | Not supported |
+| Vision | ✅ |
+| Tool use | ❌ Not supported |
 
 ---
 
@@ -248,7 +248,29 @@ make test-integration
 1. **Process overhead** - ~100-200ms latency per request from CLI spawning
 2. **Single-user** - No multi-tenant support
 3. **No session persistence** - Each request is independent
-4. **Basic tool mapping** - Only common tools mapped
+4. **Tool use not supported** - See below for details
+
+---
+
+## Why Tool Use Cannot Be Supported
+
+Anthropic's API and Claude Code CLI have **fundamentally different tool systems** that cannot be bridged:
+
+**Anthropic API Tool Use:**
+- Client defines tool schemas in the request
+- Claude returns `tool_use` blocks when it wants to call a tool
+- Client executes the tool and sends results back
+- Client controls what tools exist and how they run
+
+**Claude Code CLI Tool Use:**
+- CLI has built-in agentic tools (Bash, Read, Write, etc.)
+- Claude executes tools internally during processing
+- Client receives only the final result
+- No way to intercept tool calls or inject custom tools
+
+This is an architectural incompatibility - the CLI doesn't support the request/response tool protocol that the API uses. There is no workaround.
+
+**What this means:** If your application relies on Anthropic's tool use / function calling features, CC-Bridge cannot help. You'll need direct API access or an alternative solution.
 
 ---
 

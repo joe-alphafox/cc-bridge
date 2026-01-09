@@ -243,12 +243,38 @@ curl -N http://localhost:8321/v1/messages \
 | Parameter | Supported | Notes |
 |-----------|-----------|-------|
 | `model` | Yes | Required |
-| `messages` | Yes | Required |
+| `messages` | Yes | Required, including vision (images) |
 | `system` | Yes | System prompt |
 | `max_tokens` | Yes | Uses CLI defaults if not specified |
 | `temperature` | Yes | 0.0 to 1.0 |
 | `stream` | Yes | SSE streaming |
-| `tools` | Partial | Basic tool mapping |
+| `tools` | No | See "Tool Use Limitations" below |
+
+### Vision Support
+
+CC-Bridge supports sending images via the standard Anthropic API format:
+
+```json
+{
+  "model": "claude-sonnet-4-20250514",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "What's in this image?"},
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo..."
+        }
+      }
+    ]
+  }]
+}
+```
+
+Images are automatically extracted to temporary files and processed by the CLI's Read tool. Both base64-encoded images and URL images are supported.
 
 ### Endpoints
 
@@ -256,6 +282,21 @@ curl -N http://localhost:8321/v1/messages \
 |----------|--------|-------------|
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
 | `/health` | GET | Health check |
+
+### Tool Use Limitations
+
+**Tool use / function calling is NOT supported** and cannot be bridged. Here's why:
+
+Anthropic's API and Claude Code CLI have fundamentally different tool architectures:
+
+| Anthropic API | Claude Code CLI |
+|---------------|-----------------|
+| Client defines tool schemas in request | CLI has built-in agentic tools |
+| Claude returns `tool_use` blocks | Tools execute internally |
+| Client executes tools and returns results | Client receives only final result |
+| Client controls tool execution | No way to intercept tool calls |
+
+This is an architectural incompatibility. The CLI does not expose the tool call protocol that the API uses. If your application requires tool use / function calling, you'll need direct Anthropic API access.
 
 ---
 

@@ -97,7 +97,7 @@ func mapToolNames(tools []Tool) []string {
 }
 
 // buildCLIArgs constructs command-line arguments for claude -p
-func buildCLIArgs(req AnthropicRequest, streaming bool) []string {
+func buildCLIArgs(req AnthropicRequest, streaming bool, imageDirs []string) []string {
 	args := []string{"-p"}
 
 	// Model
@@ -121,12 +121,24 @@ func buildCLIArgs(req AnthropicRequest, streaming bool) []string {
 		args = append(args, "--append-system-prompt", req.System)
 	}
 
-	// Tools
+	// Tools - always include Read for image support
+	toolNames := []string{"Read"} // Required for vision
 	if len(req.Tools) > 0 {
-		toolNames := mapToolNames(req.Tools)
-		if len(toolNames) > 0 {
-			args = append(args, "--tools", strings.Join(toolNames, ","))
+		mappedTools := mapToolNames(req.Tools)
+		for _, t := range mappedTools {
+			if t != "Read" { // Avoid duplicates
+				toolNames = append(toolNames, t)
+			}
 		}
+	}
+	args = append(args, "--tools", strings.Join(toolNames, ","))
+
+	// Add image directories with permissions for vision support
+	if len(imageDirs) > 0 {
+		for _, dir := range imageDirs {
+			args = append(args, "--add-dir", dir)
+		}
+		args = append(args, "--permission-mode", "bypassPermissions")
 	}
 
 	return args

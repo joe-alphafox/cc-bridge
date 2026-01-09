@@ -266,7 +266,7 @@ func TestBuildCLIArgs(t *testing.T) {
 				},
 			},
 			streaming: false,
-			contains:  []string{"--tools", "Bash,Read"},
+			contains:  []string{"--tools", "Read,Bash"}, // Read always first for vision support
 		},
 		{
 			name: "opus model",
@@ -288,7 +288,7 @@ func TestBuildCLIArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := buildCLIArgs(tt.req, tt.streaming)
+			result := buildCLIArgs(tt.req, tt.streaming, nil)
 			resultStr := joinArgs(result)
 
 			for _, s := range tt.contains {
