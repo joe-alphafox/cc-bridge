@@ -1,9 +1,8 @@
 # PRD: Claude Code Bridge Service
 
-**Version:** 1.0
-**Date:** 2026-01-09
-**Status:** ✅ IMPLEMENTED
-**Priority:** Complete
+- **Version:** 1.0
+- **Date:** 2026-01-09
+- **Status:** ✅ IMPLEMENTED
 
 ---
 
