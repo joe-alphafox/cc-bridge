@@ -239,7 +239,7 @@ make test-integration
 | Temperature | ✅ |
 | Max tokens | ✅ |
 | Vision | ✅ |
-| Tool use | ❌ Not supported |
+| Tool use | ✅ Emulated |
 
 ---
 
@@ -248,29 +248,40 @@ make test-integration
 1. **Process overhead** - ~100-200ms latency per request from CLI spawning
 2. **Single-user** - No multi-tenant support
 3. **No session persistence** - Each request is independent
-4. **Tool use not supported** - See below for details
 
 ---
 
-## Why Tool Use Cannot Be Supported
+## Tool Use (Emulated)
 
-Anthropic's API and Claude Code CLI have **fundamentally different tool systems** that cannot be bridged:
+CC-Bridge emulates Anthropic's tool use protocol through prompt engineering. Your client code works exactly as it would with the real API:
 
-**Anthropic API Tool Use:**
-- Client defines tool schemas in the request
-- Claude returns `tool_use` blocks when it wants to call a tool
-- Client executes the tool and sends results back
-- Client controls what tools exist and how they run
+```python
+# This works with CC-Bridge!
+message = client.messages.create(
+    model="claude-sonnet-4-20250514",
+    max_tokens=1024,
+    tools=[{
+        "name": "get_weather",
+        "description": "Get weather for a location",
+        "input_schema": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"]
+        }
+    }],
+    messages=[{"role": "user", "content": "What's the weather in Tokyo?"}]
+)
 
-**Claude Code CLI Tool Use:**
-- CLI has built-in agentic tools (Bash, Read, Write, etc.)
-- Claude executes tools internally during processing
-- Client receives only the final result
-- No way to intercept tool calls or inject custom tools
+# Claude returns tool_use, you execute, send tool_result back
+# Exactly like the real API!
+```
 
-This is an architectural incompatibility - the CLI doesn't support the request/response tool protocol that the API uses. There is no workaround.
+**How it works:** CC-Bridge injects tool schemas into the system prompt and instructs Claude to output tool calls in the native Anthropic JSON format. The response is parsed and returned as proper `tool_use` content blocks.
 
-**What this means:** If your application relies on Anthropic's tool use / function calling features, CC-Bridge cannot help. You'll need direct API access or an alternative solution.
+**Trade-offs:**
+- ~150 extra tokens for tool instructions
+- Each tool round-trip requires a CLI invocation
+- Works reliably because Claude is trained on this format
 
 ---
 

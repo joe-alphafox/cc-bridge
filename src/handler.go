@@ -61,24 +61,55 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 		debugLog("Processed %d images, temp dir: %s", len(visionCtx.Images), visionCtx.TempDir)
 	}
 
-	// Build prompt from processed messages
-	prompt := buildPrompt(processedMessages)
+	// Check if request has tools (tool use emulation)
+	hasTools := HasToolsInRequest(req)
+
+	// Build prompt - use tool-aware conversion if tools present
+	var prompt string
+	modifiedReq := req
+
+	if hasTools {
+		debugLog("Tool use detected: %d tools", len(req.Tools))
+		// Inject tool instructions into system prompt
+		modifiedReq.System = GenerateToolSystemPrompt(req.Tools, req.System)
+		// Convert messages handling tool_use and tool_result blocks
+		prompt = ConvertMessagesWithTools(processedMessages)
+	} else {
+		prompt = buildPrompt(processedMessages)
+	}
 
 	// Route to streaming or non-streaming handler
 	if req.Stream {
-		handleStreamingRequest(w, req, prompt, imageDirs)
+		handleStreamingRequest(w, modifiedReq, prompt, imageDirs, hasTools)
 		return
 	}
 
 	// Execute CLI
-	cliResp, err := executeCLI(req, prompt, imageDirs)
+	cliResp, err := executeCLI(modifiedReq, prompt, imageDirs)
 	if err != nil {
 		debugLog("CLI error: %v", err)
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", err.Error())
 		return
 	}
 
-	// Format response
+	// Check for tool calls in response
+	if hasTools {
+		toolCalls, _, isToolCall := ParseToolCalls(cliResp.Result)
+		if isToolCall {
+			debugLog("Detected %d tool call(s) in response", len(toolCalls))
+			resp := FormatToolUseResponse(toolCalls, req, Usage{
+				InputTokens:  cliResp.Usage.InputTokens,
+				OutputTokens: cliResp.Usage.OutputTokens,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(resp); err != nil {
+				log.Printf("Error encoding tool use response: %v", err)
+			}
+			return
+		}
+	}
+
+	// Format normal response
 	resp := formatAnthropicResponse(cliResp, req)
 
 	// Return JSON response

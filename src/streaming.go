@@ -32,7 +32,7 @@ type CLIResultEvent struct {
 }
 
 // handleStreamingRequest handles streaming SSE responses
-func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt string, imageDirs []string) {
+func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt string, imageDirs []string, hasTools bool) {
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -74,6 +74,58 @@ func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt 
 	// Generate message ID
 	messageID := generateMessageID()
 
+	// Track state
+	var fullResult string
+	var inputTokens, outputTokens int
+
+	// Use a larger buffer for scanner to handle long lines
+	scanner := bufio.NewScanner(stdout)
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 1024*1024) // 1MB max line size
+
+	// For tool use, we need to buffer the response to check for tool calls
+	// For non-tool requests, we stream immediately
+	if hasTools {
+		// Buffer mode: collect full response, then decide
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				continue
+			}
+
+			var baseEvent struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal([]byte(line), &baseEvent); err != nil {
+				continue
+			}
+
+			if baseEvent.Type == "result" {
+				var resultEvent CLIResultEvent
+				if json.Unmarshal([]byte(line), &resultEvent) == nil {
+					fullResult = resultEvent.Result
+					inputTokens = resultEvent.Usage.InputTokens
+					outputTokens = resultEvent.Usage.OutputTokens
+				}
+			}
+		}
+
+		cmd.Wait()
+
+		// Check if response is a tool call
+		toolCalls, _, isToolCall := ParseToolCalls(fullResult)
+		if isToolCall {
+			// Emit tool_use SSE events
+			emitToolUseSSE(w, flusher, messageID, toolCalls, req.Model, outputTokens)
+			return
+		}
+
+		// Not a tool call - emit as normal text
+		emitTextSSE(w, flusher, messageID, fullResult, req.Model, outputTokens)
+		return
+	}
+
+	// Normal streaming mode (no tools)
 	// Send message_start event
 	messageStart := MessageStartEvent{
 		Type: "message_start",
@@ -90,16 +142,9 @@ func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt 
 	}
 	writeSSEEvent(w, flusher, "message_start", messageStart)
 
-	// Track state
 	contentBlockIndex := 0
 	sentBlockStart := false
 	sentText := ""
-	var inputTokens, outputTokens int
-
-	// Use a larger buffer for scanner to handle long lines
-	scanner := bufio.NewScanner(stdout)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024) // 1MB max line size
 
 	// Read and process stream
 	for scanner.Scan() {
@@ -244,6 +289,148 @@ func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt 
 	writeSSEEvent(w, flusher, "message_stop", messageStop)
 
 	_ = inputTokens // We have this but don't use it in the final event per Anthropic spec
+}
+
+// emitToolUseSSE emits SSE events for a tool use response
+func emitToolUseSSE(w http.ResponseWriter, flusher http.Flusher, messageID string, calls []ParsedToolCall, model string, outputTokens int) {
+	// message_start
+	messageStart := MessageStartEvent{
+		Type: "message_start",
+		Message: MessageStartMessage{
+			ID:           messageID,
+			Type:         "message",
+			Role:         "assistant",
+			Content:      []ContentBlock{},
+			Model:        model,
+			StopReason:   nil,
+			StopSequence: nil,
+			Usage:        Usage{InputTokens: 0, OutputTokens: 0},
+		},
+	}
+	writeSSEEvent(w, flusher, "message_start", messageStart)
+
+	// Emit each tool call as a content block
+	for i, call := range calls {
+		// content_block_start for tool_use
+		blockStart := map[string]interface{}{
+			"type":  "content_block_start",
+			"index": i,
+			"content_block": map[string]interface{}{
+				"type":  "tool_use",
+				"id":    call.ID,
+				"name":  call.Name,
+				"input": map[string]interface{}{},
+			},
+		}
+		writeSSEEvent(w, flusher, "content_block_start", blockStart)
+
+		// content_block_delta with input
+		inputJSON, _ := json.Marshal(call.Input)
+		blockDelta := map[string]interface{}{
+			"type":  "content_block_delta",
+			"index": i,
+			"delta": map[string]interface{}{
+				"type":          "input_json_delta",
+				"partial_json": string(inputJSON),
+			},
+		}
+		writeSSEEvent(w, flusher, "content_block_delta", blockDelta)
+
+		// content_block_stop
+		blockStop := ContentBlockStopEvent{
+			Type:  "content_block_stop",
+			Index: i,
+		}
+		writeSSEEvent(w, flusher, "content_block_stop", blockStop)
+	}
+
+	// message_delta with stop_reason
+	messageDelta := MessageDeltaEvent{
+		Type: "message_delta",
+		Delta: MessageDeltaData{
+			StopReason:   "tool_use",
+			StopSequence: nil,
+		},
+		Usage: MessageDeltaUsage{
+			OutputTokens: outputTokens,
+		},
+	}
+	writeSSEEvent(w, flusher, "message_delta", messageDelta)
+
+	// message_stop
+	messageStop := MessageStopEvent{
+		Type: "message_stop",
+	}
+	writeSSEEvent(w, flusher, "message_stop", messageStop)
+}
+
+// emitTextSSE emits SSE events for a text response (used when tool mode but no tool call)
+func emitTextSSE(w http.ResponseWriter, flusher http.Flusher, messageID string, text string, model string, outputTokens int) {
+	// message_start
+	messageStart := MessageStartEvent{
+		Type: "message_start",
+		Message: MessageStartMessage{
+			ID:           messageID,
+			Type:         "message",
+			Role:         "assistant",
+			Content:      []ContentBlock{},
+			Model:        model,
+			StopReason:   nil,
+			StopSequence: nil,
+			Usage:        Usage{InputTokens: 0, OutputTokens: 0},
+		},
+	}
+	writeSSEEvent(w, flusher, "message_start", messageStart)
+
+	// content_block_start
+	blockStart := ContentBlockStartEvent{
+		Type:  "content_block_start",
+		Index: 0,
+		ContentBlock: ContentBlock{
+			Type: "text",
+			Text: "",
+		},
+	}
+	writeSSEEvent(w, flusher, "content_block_start", blockStart)
+
+	// Stream text in chunks
+	for _, chunk := range chunkText(text, 50) {
+		delta := ContentBlockDeltaEvent{
+			Type:  "content_block_delta",
+			Index: 0,
+			Delta: TextDelta{
+				Type: "text_delta",
+				Text: chunk,
+			},
+		}
+		writeSSEEvent(w, flusher, "content_block_delta", delta)
+	}
+
+	// content_block_stop
+	blockStop := ContentBlockStopEvent{
+		Type:  "content_block_stop",
+		Index: 0,
+	}
+	writeSSEEvent(w, flusher, "content_block_stop", blockStop)
+
+	// message_delta
+	messageDelta := MessageDeltaEvent{
+		Type: "message_delta",
+		Delta: MessageDeltaData{
+			StopReason:   "end_turn",
+			StopSequence: nil,
+		},
+		Usage: MessageDeltaUsage{
+			OutputTokens: outputTokens,
+		},
+	}
+	writeSSEEvent(w, flusher, "message_delta", messageDelta)
+
+	// message_stop
+	messageStop := MessageStopEvent{
+		Type: "message_stop",
+	}
+	writeSSEEvent(w, flusher, "message_stop", messageStop)
 }
 
 // chunkText splits text into chunks for streaming simulation

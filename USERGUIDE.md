@@ -248,7 +248,7 @@ curl -N http://localhost:8321/v1/messages \
 | `max_tokens` | Yes | Uses CLI defaults if not specified |
 | `temperature` | Yes | 0.0 to 1.0 |
 | `stream` | Yes | SSE streaming |
-| `tools` | No | See "Tool Use Limitations" below |
+| `tools` | Yes | Emulated via prompt engineering |
 
 ### Vision Support
 
@@ -283,20 +283,54 @@ Images are automatically extracted to temporary files and processed by the CLI's
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
 | `/health` | GET | Health check |
 
-### Tool Use Limitations
+### Tool Use Support
 
-**Tool use / function calling is NOT supported** and cannot be bridged. Here's why:
+CC-Bridge fully supports Anthropic's tool use API through emulation. Your existing code works unchanged:
 
-Anthropic's API and Claude Code CLI have fundamentally different tool architectures:
+```javascript
+const message = await client.messages.create({
+  model: 'claude-sonnet-4-20250514',
+  max_tokens: 1024,
+  tools: [{
+    name: 'get_weather',
+    description: 'Get current weather for a location',
+    input_schema: {
+      type: 'object',
+      properties: {
+        location: { type: 'string', description: 'City name' }
+      },
+      required: ['location']
+    }
+  }],
+  messages: [{ role: 'user', content: "What's the weather in Paris?" }]
+});
 
-| Anthropic API | Claude Code CLI |
-|---------------|-----------------|
-| Client defines tool schemas in request | CLI has built-in agentic tools |
-| Claude returns `tool_use` blocks | Tools execute internally |
-| Client executes tools and returns results | Client receives only final result |
-| Client controls tool execution | No way to intercept tool calls |
+// If Claude wants to use a tool:
+// message.stop_reason === 'tool_use'
+// message.content[0].type === 'tool_use'
+// message.content[0].name === 'get_weather'
+// message.content[0].input === { location: 'Paris' }
 
-This is an architectural incompatibility. The CLI does not expose the tool call protocol that the API uses. If your application requires tool use / function calling, you'll need direct Anthropic API access.
+// Execute your tool, then send the result back:
+const result = await client.messages.create({
+  model: 'claude-sonnet-4-20250514',
+  max_tokens: 1024,
+  tools: [...],
+  messages: [
+    { role: 'user', content: "What's the weather in Paris?" },
+    { role: 'assistant', content: message.content },
+    { role: 'user', content: [{
+      type: 'tool_result',
+      tool_use_id: message.content[0].id,
+      content: '22°C, sunny'
+    }]}
+  ]
+});
+```
+
+**How it works:** CC-Bridge injects your tool schemas into the system prompt and instructs Claude to output tool calls in Anthropic's native JSON format. This works reliably because Claude is already trained on this format.
+
+**Note:** Each tool call round-trip requires a separate CLI invocation (~100-200ms overhead).
 
 ---
 
