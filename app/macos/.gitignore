@@ -1,0 +1,15 @@
+# Swift build artifacts
+.build/
+.swiftpm/
+
+# Release artifacts
+release/
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcscheme
+
+# OS files
+.DS_Store
