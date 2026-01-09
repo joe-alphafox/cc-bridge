@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -11,9 +12,26 @@ import (
 )
 
 func main() {
-	// Get configuration
-	port := getEnvOrDefault("CC_BRIDGE_PORT", "8080")
-	host := getEnvOrDefault("CC_BRIDGE_HOST", "0.0.0.0")
+	// Parse command-line flags
+	portFlag := flag.String("port", "", "Server port (default: 8321)")
+	hostFlag := flag.String("host", "", "Bind address (default: 0.0.0.0)")
+	flag.Parse()
+
+	// Priority: flag > env var > default
+	port := "8321"
+	if *portFlag != "" {
+		port = *portFlag
+	} else if envPort := os.Getenv("CC_BRIDGE_PORT"); envPort != "" {
+		port = envPort
+	}
+
+	host := "0.0.0.0"
+	if *hostFlag != "" {
+		host = *hostFlag
+	} else if envHost := os.Getenv("CC_BRIDGE_HOST"); envHost != "" {
+		host = envHost
+	}
+
 	addr := host + ":" + port
 
 	// Set up routes

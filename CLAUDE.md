@@ -42,19 +42,18 @@ Claude Code and cannot be used for other API requests.
 # Clone/create project
 cd cc-bridge
 
-# Initialize Go module
-go mod init github.com/yourusername/cc-bridge
+# Build
+make build
 
-# Install dependencies (minimal)
-go mod tidy
+# Run server (default port 8321)
+./build/ccbridge
 
-# Run server
-go run main.go
+# Or with custom port
+./build/ccbridge --port 9000
 
 # Test
-curl -X POST http://localhost:8080/v1/messages \
+curl -X POST http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
-  -H "x-api-key: dummy" \
   -d '{"model": "claude-sonnet-4-20250514", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
@@ -85,13 +84,16 @@ Anthropic API
 #### File Structure
 ```
 cc-bridge/
-├── main.go              # HTTP server entry point
-├── handler.go           # Request handler
-├── request.go           # Parse Anthropic request
-├── response.go          # Format Anthropic response
-├── cli.go               # Execute claude -p
-├── mapper.go            # Map API params ↔ CLI flags
-├── main_test.go         # Integration tests
+├── src/
+│   ├── main.go          # HTTP server entry point
+│   ├── handler.go       # Request handler
+│   ├── types.go         # Type definitions
+│   ├── cli.go           # Execute claude -p
+│   ├── mapper.go        # Map API params ↔ CLI flags
+│   ├── streaming.go     # SSE streaming support
+│   └── *_test.go        # Tests
+├── build/               # Compiled binaries
+├── Makefile             # Build commands
 └── go.mod
 ```
 
@@ -431,7 +433,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 const client = new Anthropic({
   apiKey: 'dummy-ignored',
-  baseURL: 'http://localhost:8080',
+  baseURL: 'http://localhost:8321',
 });
 
 // Non-streaming
@@ -548,11 +550,24 @@ claude setup-token
 
 ## Configuration
 
+### Command-Line Flags
+
+```bash
+./build/ccbridge --port 9000 --host 127.0.0.1
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--port` | `8321` | Server port |
+| `--host` | `0.0.0.0` | Bind address |
+
 ### Environment Variables
+
+Environment variables are used as fallbacks when flags are not provided.
 
 ```bash
 # Server
-export CC_BRIDGE_PORT=8080
+export CC_BRIDGE_PORT=8321
 export CC_BRIDGE_HOST=0.0.0.0
 
 # Claude CLI
@@ -563,22 +578,6 @@ export CLAUDE_CLI_TIMEOUT=300s
 export CC_BRIDGE_DEBUG=true
 ```
 
-### Command-Line Flags
-
-```go
-// main.go
-var (
-    port       = flag.String("port", "8080", "Server port")
-    cliPath    = flag.String("cli-path", "claude", "Path to claude CLI")
-    debug      = flag.Bool("debug", false, "Enable debug logging")
-)
-
-func main() {
-    flag.Parse()
-    // use flags
-}
-```
-
 ---
 
 ## Deployment
@@ -586,7 +585,8 @@ func main() {
 ### Local Development
 
 ```bash
-go run main.go --port 8080 --debug
+make build
+./build/ccbridge --port 8321
 ```
 
 ### Docker
@@ -596,16 +596,16 @@ go run main.go --port 8080 --debug
 FROM golang:1.21-alpine AS builder
 WORKDIR /app
 COPY . .
-RUN go build -o cc-bridge .
+RUN go build -o build/ccbridge ./src
 
 FROM node:20-alpine
 # Install Claude CLI
 RUN npm install -g claude-code
 
-COPY --from=builder /app/cc-bridge /usr/local/bin/
+COPY --from=builder /app/build/ccbridge /usr/local/bin/
 
-EXPOSE 8080
-CMD ["cc-bridge"]
+EXPOSE 8321
+CMD ["ccbridge"]
 ```
 
 ```yaml
@@ -615,9 +615,9 @@ services:
   cc-bridge:
     build: .
     ports:
-      - "8080:8080"
+      - "8321:8321"
     environment:
-      - CC_BRIDGE_PORT=8080
+      - CC_BRIDGE_PORT=8321
       - CC_BRIDGE_DEBUG=false
     volumes:
       - ~/.claude:/root/.claude  # Claude config

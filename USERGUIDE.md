@@ -81,10 +81,10 @@ git clone https://github.com/yourusername/cc-bridge.git
 cd cc-bridge
 
 # Build
-go build -o cc-bridge .
+make build
 
 # Verify
-./cc-bridge --help
+./build/ccbridge --help
 ```
 
 ### Option B: Download Binary
@@ -98,27 +98,39 @@ Download a pre-built binary from the [Releases](https://github.com/yourusername/
 ### Basic Usage
 
 ```bash
-# Start the server (default port 8080)
-./cc-bridge
+# Start the server (default port 8321)
+./build/ccbridge
 
-# Or with custom port
-CC_BRIDGE_PORT=3000 ./cc-bridge
+# Or with custom port via flag
+./build/ccbridge --port 9000
+
+# Or with custom port via environment variable
+CC_BRIDGE_PORT=3000 ./build/ccbridge
 
 # With debug logging
-CC_BRIDGE_DEBUG=true ./cc-bridge
+CC_BRIDGE_DEBUG=true ./build/ccbridge
 ```
 
 You should see:
 ```
-2024/01/09 10:00:00 CC-Bridge starting on 0.0.0.0:8080
+2024/01/09 10:00:00 CC-Bridge starting on 0.0.0.0:8321
 2024/01/09 10:00:00 Debug mode: false
 ```
 
-### Configuration Options
+### Command-Line Flags
 
-| Environment Variable | Default | Description |
-|---------------------|---------|-------------|
-| `CC_BRIDGE_PORT` | `8080` | Server port |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--port` | `8321` | Server port |
+| `--host` | `0.0.0.0` | Bind address |
+
+### Environment Variables
+
+Environment variables are used as fallbacks when flags are not provided.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CC_BRIDGE_PORT` | `8321` | Server port |
 | `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
@@ -137,7 +149,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 const client = new Anthropic({
   apiKey: 'dummy',  // Required by SDK but ignored by CC-Bridge
-  baseURL: 'http://localhost:8080',
+  baseURL: 'http://localhost:8321',
 });
 
 // Non-streaming
@@ -170,7 +182,7 @@ import anthropic
 
 client = anthropic.Anthropic(
     api_key="dummy",  # Required but ignored
-    base_url="http://localhost:8080"
+    base_url="http://localhost:8321"
 )
 
 # Non-streaming
@@ -195,7 +207,7 @@ with client.messages.stream(
 
 ```bash
 # Non-streaming
-curl -X POST http://localhost:8080/v1/messages \
+curl -X POST http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-sonnet-4-20250514",
@@ -204,7 +216,7 @@ curl -X POST http://localhost:8080/v1/messages \
   }'
 
 # Streaming
-curl -N http://localhost:8080/v1/messages \
+curl -N http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-sonnet-4-20250514",
@@ -278,7 +290,7 @@ Each request spawns a new CLI process, which has overhead. This is expected beha
 Ensure your HTTP client supports Server-Sent Events (SSE). Some HTTP libraries don't handle SSE well. Test with curl:
 
 ```bash
-curl -N http://localhost:8080/v1/messages \
+curl -N http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{"model":"claude-haiku-3-5-20241022","messages":[{"role":"user","content":"Hi"}],"stream":true}'
 ```
@@ -288,7 +300,7 @@ curl -N http://localhost:8080/v1/messages \
 Enable debug logging to see what's happening:
 
 ```bash
-CC_BRIDGE_DEBUG=true ./cc-bridge
+CC_BRIDGE_DEBUG=true ./build/ccbridge
 ```
 
 This will log:
@@ -314,10 +326,10 @@ After=network.target
 Type=simple
 User=youruser
 WorkingDirectory=/path/to/cc-bridge
-ExecStart=/path/to/cc-bridge
+ExecStart=/path/to/cc-bridge/build/ccbridge
 Restart=always
 RestartSec=5
-Environment=CC_BRIDGE_PORT=8080
+Environment=CC_BRIDGE_PORT=8321
 
 [Install]
 WantedBy=multi-user.target
@@ -344,7 +356,7 @@ Create `~/Library/LaunchAgents/com.ccbridge.plist`:
     <string>com.ccbridge</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/path/to/cc-bridge</string>
+        <string>/path/to/cc-bridge/build/ccbridge</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -353,7 +365,7 @@ Create `~/Library/LaunchAgents/com.ccbridge.plist`:
     <key>EnvironmentVariables</key>
     <dict>
         <key>CC_BRIDGE_PORT</key>
-        <string>8080</string>
+        <string>8321</string>
     </dict>
 </dict>
 </plist>
@@ -383,13 +395,10 @@ launchctl load ~/Library/LaunchAgents/com.ccbridge.plist
 
 ```bash
 # Unit tests (fast, no CLI needed)
-go test -v ./...
+make test
 
 # Integration tests (requires authenticated Claude CLI)
-go test -tags=integration -v ./...
-
-# With coverage
-go test -cover ./...
+make test-integration
 ```
 
 ---

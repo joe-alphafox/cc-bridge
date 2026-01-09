@@ -1,5 +1,7 @@
-# Compiled binary
+# Build output
+build/
 cc-bridge
+ccbridge
 
 # Claude Code session files
 .claude/

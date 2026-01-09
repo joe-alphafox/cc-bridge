@@ -42,7 +42,7 @@ const client = new Anthropic({
 // After (CC-Bridge):
 const client = new Anthropic({
   apiKey: "dummy",                     // Ignored by bridge
-  baseURL: "http://localhost:8080"     // Point to CC-Bridge
+  baseURL: "http://localhost:8321"     // Point to CC-Bridge
 });
 
 // Zero code changes needed! All SDK features work:
@@ -95,17 +95,19 @@ git clone https://github.com/yourusername/cc-bridge.git
 cd cc-bridge
 
 # Build
-go build -o cc-bridge .
+make build
 
-# Run
-./cc-bridge
-# Server starts on http://localhost:8080
+# Run (default port 8321)
+./build/ccbridge
+
+# Or with custom port
+./build/ccbridge --port 9000
 ```
 
 ### Test It
 
 ```bash
-curl -X POST http://localhost:8080/v1/messages \
+curl -X POST http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-sonnet-4-20250514",
@@ -124,7 +126,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 const client = new Anthropic({
   apiKey: 'dummy',
-  baseURL: 'http://localhost:8080',
+  baseURL: 'http://localhost:8321',
 });
 
 const message = await client.messages.create({
@@ -141,7 +143,7 @@ import anthropic
 
 client = anthropic.Anthropic(
     api_key="dummy",
-    base_url="http://localhost:8080"
+    base_url="http://localhost:8321"
 )
 
 message = client.messages.create(
@@ -169,9 +171,24 @@ Anthropic API
 
 ## Configuration
 
-| Environment Variable | Default | Description |
-|---------------------|---------|-------------|
-| `CC_BRIDGE_PORT` | `8080` | Server port |
+### Command-Line Flags
+
+```bash
+./build/ccbridge --port 9000 --host 127.0.0.1
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--port` | `8321` | Server port |
+| `--host` | `0.0.0.0` | Bind address |
+
+### Environment Variables
+
+Environment variables are used as fallbacks when flags are not provided.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CC_BRIDGE_PORT` | `8321` | Server port |
 | `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
@@ -183,16 +200,19 @@ Anthropic API
 
 ```
 cc-bridge/
-├── main.go            # HTTP server entry point
-├── handler.go         # Request handlers
-├── types.go           # Type definitions
-├── cli.go             # Claude CLI execution
-├── mapper.go          # API params ↔ CLI flags
-├── streaming.go       # SSE streaming support
-├── *_test.go          # Tests
-├── USERGUIDE.md       # Complete user guide
-├── CLAUDE.md          # Development guide
-└── README.md          # This file
+├── src/
+│   ├── main.go            # HTTP server entry point
+│   ├── handler.go         # Request handlers
+│   ├── types.go           # Type definitions
+│   ├── cli.go             # Claude CLI execution
+│   ├── mapper.go          # API params ↔ CLI flags
+│   ├── streaming.go       # SSE streaming support
+│   └── *_test.go          # Tests
+├── build/                 # Compiled binaries (gitignored)
+├── Makefile               # Build commands
+├── USERGUIDE.md           # Complete user guide
+├── CLAUDE.md              # Development guide
+└── README.md              # This file
 ```
 
 ---
@@ -201,10 +221,10 @@ cc-bridge/
 
 ```bash
 # Unit tests
-go test -v ./...
+make test
 
 # Integration tests (requires authenticated Claude CLI)
-go test -tags=integration -v ./...
+make test-integration
 ```
 
 ---
