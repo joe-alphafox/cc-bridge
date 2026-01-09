@@ -231,15 +231,74 @@ make test-integration
 
 ## API Compatibility
 
-| Feature | Status |
-|---------|--------|
-| Non-streaming | ✅ |
-| Streaming (SSE) | ✅ |
-| System prompts | ✅ |
-| Temperature | ✅ |
-| Max tokens | ✅ |
-| Vision | ✅ |
-| Tool use | ✅ Emulated |
+### Parity Summary
+
+| Category | Parity | Notes |
+|----------|--------|-------|
+| **SDK Compatibility** | 100% | All parameters accepted, code runs without changes |
+| **Content Types** | 100% | text, image, document, tool_use, tool_result |
+| **Tools & Structured Output** | 100% | Full tool use cycle, JSON schema |
+| **Streaming** | 100% | All 6 SSE event types |
+| **Sampling Parameters** | 0% | CLI limitation (see below) |
+
+### 100% Supported Features
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Non-streaming | ✅ | Full support |
+| Streaming (SSE) | ✅ | All events: message_start, content_block_*, message_delta, message_stop |
+| System prompts | ✅ | Via `--append-system-prompt` |
+| Vision (images) | ✅ | Base64 and URL (JPEG, PNG, GIF, WebP) |
+| Documents (PDF) | ✅ | Base64 PDFs via Read tool |
+| Tool use | ✅ | Full cycle: definitions → tool_use → tool_result |
+| Tool choice | ✅ | `auto`, `any`, `tool` with JSON schema enforcement |
+| Structured output | ✅ | Native via `--json-schema` flag |
+| Extended thinking | ✅ | Simulated via `<thinking>` blocks |
+| All models | ✅ | opus, sonnet, haiku |
+
+### CLI Limitation: Sampling Parameters
+
+The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts them for SDK compatibility, but they have no effect:
+
+| Parameter | Status | Why |
+|-----------|--------|-----|
+| `temperature` | ⚠️ Accepted, ignored | No `--temperature` flag exists |
+| `top_p` | ⚠️ Accepted, ignored | No `--top-p` flag exists |
+| `top_k` | ⚠️ Accepted, ignored | No `--top-k` flag exists |
+| `max_tokens` | ⚠️ Accepted, ignored | No `--max-tokens` flag exists |
+| `stop_sequences` | ⚠️ Accepted, ignored | No `--stop-sequences` flag exists |
+
+**This is a CLI limitation, not a CC-Bridge limitation.** Claude uses its default sampling behavior. For most use cases, this works fine. If you need precise control over sampling, you'll need direct API access.
+
+### Beta Features
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Extended thinking | ⚠️ Simulated | Works via `<thinking>` prompt engineering |
+| `bash_20250124` | ✅ Supported | Maps to CLI Bash tool |
+| `text_editor_20250124` | ✅ Supported | Maps to CLI Edit tool |
+| Computer use (mouse/keyboard) | ❌ | Requires `anthropic-beta` header |
+| Prompt caching | ❌ | Requires `anthropic-beta` header |
+| Batch API | ❌ | Different endpoint (`/v1/messages/batches`) |
+
+### Not Available (Requires Direct API)
+
+| Feature | Status | Reason |
+|---------|--------|--------|
+| Native thinking tokens | ⚠️ | CLI blocks beta headers (simulated instead) |
+| Precise token counting | ⚠️ | Usage is estimated from CLI output |
+| Beta headers | ❌ | CLI blocks custom `anthropic-beta` headers |
+
+---
+
+## CLI Optimizations
+
+CC-Bridge uses these CLI flags for optimal performance:
+
+| Flag | Purpose |
+|------|---------|
+| `--no-session-persistence` | Ephemeral sessions, no disk I/O |
+| `--dangerously-skip-permissions` | Bridge handles security, skip CLI prompts |
 
 ---
 
@@ -247,7 +306,56 @@ make test-integration
 
 1. **Process overhead** - ~100-200ms latency per request from CLI spawning
 2. **Single-user** - No multi-tenant support
-3. **No session persistence** - Each request is independent
+3. **No session persistence** - Each request is independent (by design)
+4. **Sampling parameters ignored** - Temperature, top_p, top_k use Claude defaults
+
+---
+
+## Structured Output
+
+CC-Bridge supports structured output via the CLI's `--json-schema` flag:
+
+```python
+message = client.messages.create(
+    model="claude-sonnet-4-20250514",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Extract the name and email"}],
+    output_format={
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "email": {"type": "string"}
+            },
+            "required": ["name", "email"]
+        }
+    }
+)
+```
+
+---
+
+## Extended Thinking (Simulated)
+
+CC-Bridge simulates extended thinking via prompt engineering. When enabled, Claude shows its reasoning in `<thinking>` blocks:
+
+```python
+message = client.messages.create(
+    model="claude-sonnet-4-20250514",
+    max_tokens=2048,
+    messages=[{"role": "user", "content": "What is 127 * 43?"}],
+    thinking={"type": "enabled", "budget_tokens": 5000}
+)
+
+# Response includes thinking block:
+# content[0].type == "thinking"
+# content[0].thinking == "Let me work through this step by step..."
+# content[1].type == "text"
+# content[1].text == "127 × 43 = 5,461"
+```
+
+**Note:** This is simulated thinking via prompt engineering, not native API thinking tokens. The `budget_tokens` parameter is accepted for compatibility but doesn't limit actual token usage.
 
 ---
 

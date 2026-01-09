@@ -2,16 +2,38 @@ package main
 
 // AnthropicRequest represents an incoming Anthropic API request
 type AnthropicRequest struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	System      string    `json:"system,omitempty"`
-	MaxTokens   int       `json:"max_tokens,omitempty"`
-	Temperature *float64  `json:"temperature,omitempty"`
-	TopP        *float64  `json:"top_p,omitempty"`
-	TopK        *int      `json:"top_k,omitempty"`
-	Tools       []Tool    `json:"tools,omitempty"`
-	Stream      bool      `json:"stream,omitempty"`
-	StopSequences []string `json:"stop_sequences,omitempty"`
+	Model         string                 `json:"model"`
+	Messages      []Message              `json:"messages"`
+	System        string                 `json:"system,omitempty"`
+	MaxTokens     int                    `json:"max_tokens,omitempty"`
+	Temperature   *float64               `json:"temperature,omitempty"`
+	TopP          *float64               `json:"top_p,omitempty"`
+	TopK          *int                   `json:"top_k,omitempty"`
+	Tools         []Tool                 `json:"tools,omitempty"`
+	ToolChoice    *ToolChoice            `json:"tool_choice,omitempty"`
+	Stream        bool                   `json:"stream,omitempty"`
+	StopSequences []string               `json:"stop_sequences,omitempty"`
+	OutputFormat  *OutputFormat          `json:"output_format,omitempty"`
+	Metadata      map[string]interface{} `json:"metadata,omitempty"` // Accepted but ignored
+	Thinking      *ThinkingConfig        `json:"thinking,omitempty"` // Extended thinking config
+}
+
+// OutputFormat specifies structured output format
+type OutputFormat struct {
+	Type   string                 `json:"type"`             // "json_schema"
+	Schema map[string]interface{} `json:"schema,omitempty"` // JSON Schema
+}
+
+// ThinkingConfig controls extended thinking
+type ThinkingConfig struct {
+	Type         string `json:"type"`                    // "enabled" or "disabled"
+	BudgetTokens int    `json:"budget_tokens,omitempty"` // Token budget for thinking
+}
+
+// ToolChoice controls how Claude uses tools
+type ToolChoice struct {
+	Type string `json:"type"`           // "auto", "any", or "tool"
+	Name string `json:"name,omitempty"` // Required when type is "tool"
 }
 
 // Message represents a conversation message
@@ -22,15 +44,17 @@ type Message struct {
 
 // ContentBlock represents a content block in a message
 type ContentBlock struct {
-	Type  string `json:"type"`
-	Text  string `json:"text,omitempty"`
-	ID    string `json:"id,omitempty"`
-	Name  string `json:"name,omitempty"`
-	Input any    `json:"input,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ID       string `json:"id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Input    any    `json:"input,omitempty"`
+	Thinking string `json:"thinking,omitempty"` // For thinking blocks
 }
 
 // Tool represents a tool definition
 type Tool struct {
+	Type        string                 `json:"type,omitempty"`        // For Anthropic built-in tools (e.g., "bash_20250124")
 	Name        string                 `json:"name"`
 	Description string                 `json:"description,omitempty"`
 	InputSchema map[string]interface{} `json:"input_schema,omitempty"`

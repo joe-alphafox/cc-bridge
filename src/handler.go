@@ -55,14 +55,15 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get image directories for CLI permissions
-	imageDirs := visionCtx.GetImageDirs()
-	if visionCtx.HasImages() {
-		debugLog("Processed %d images, temp dir: %s", len(visionCtx.Images), visionCtx.TempDir)
+	// Get media directories for CLI permissions
+	mediaDirs := visionCtx.GetImageDirs()
+	if visionCtx.HasMedia() {
+		debugLog("Processed %d media files, temp dir: %s", len(visionCtx.Files), visionCtx.TempDir)
 	}
 
 	// Check if request has tools (tool use emulation)
 	hasTools := HasToolsInRequest(req)
+	hasThinking := HasThinkingEnabled(req)
 
 	// Build prompt - use tool-aware conversion if tools present
 	var prompt string
@@ -71,21 +72,27 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 	if hasTools {
 		debugLog("Tool use detected: %d tools", len(req.Tools))
 		// Inject tool instructions into system prompt
-		modifiedReq.System = GenerateToolSystemPrompt(req.Tools, req.System)
+		modifiedReq.System = GenerateToolSystemPrompt(req.Tools, req.System, req.ToolChoice)
 		// Convert messages handling tool_use and tool_result blocks
 		prompt = ConvertMessagesWithTools(processedMessages)
 	} else {
 		prompt = buildPrompt(processedMessages)
 	}
 
+	// Add thinking prompt if enabled
+	if hasThinking {
+		debugLog("Extended thinking enabled (simulated)")
+		modifiedReq.System = GenerateThinkingPrompt(req.Thinking, modifiedReq.System)
+	}
+
 	// Route to streaming or non-streaming handler
 	if req.Stream {
-		handleStreamingRequest(w, modifiedReq, prompt, imageDirs, hasTools)
+		handleStreamingRequest(w, modifiedReq, prompt, mediaDirs, hasTools)
 		return
 	}
 
 	// Execute CLI
-	cliResp, err := executeCLI(modifiedReq, prompt, imageDirs)
+	cliResp, err := executeCLI(modifiedReq, prompt, mediaDirs)
 	if err != nil {
 		debugLog("CLI error: %v", err)
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", err.Error())
@@ -109,8 +116,24 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Format normal response
-	resp := formatAnthropicResponse(cliResp, req)
+	// Check for thinking blocks in response
+	var resp *AnthropicResponse
+	if hasThinking {
+		thinking, answer, foundThinking := ParseThinkingBlocks(cliResp.Result)
+		if foundThinking {
+			debugLog("Parsed thinking block (%d chars)", len(thinking))
+			resp = FormatThinkingResponse(thinking, answer, req, Usage{
+				InputTokens:  cliResp.Usage.InputTokens,
+				OutputTokens: cliResp.Usage.OutputTokens,
+			})
+		} else {
+			// No thinking found, format as normal response
+			resp = formatAnthropicResponse(cliResp, req)
+		}
+	} else {
+		// Format normal response
+		resp = formatAnthropicResponse(cliResp, req)
+	}
 
 	// Return JSON response
 	w.Header().Set("Content-Type", "application/json")

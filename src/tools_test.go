@@ -11,6 +11,7 @@ func TestGenerateToolSystemPrompt(t *testing.T) {
 		name           string
 		tools          []Tool
 		existingSystem string
+		toolChoice     *ToolChoice
 		wantContains   []string
 	}{
 		{
@@ -29,13 +30,14 @@ func TestGenerateToolSystemPrompt(t *testing.T) {
 				},
 			},
 			existingSystem: "",
+			toolChoice:     nil,
 			wantContains: []string{
 				"<tools>",
 				"</tools>",
 				"get_weather",
 				"Get weather for a location",
-				`{"type":"tool_use","name":"TOOL_NAME","input":{...}}`,
-				"Output ONLY the JSON",
+				`{"type":"tool_use","name":"<TOOL_NAME>","input":{<PARAMETERS>}}`,
+				"output ONLY the JSON object",
 			},
 		},
 		{
@@ -44,6 +46,7 @@ func TestGenerateToolSystemPrompt(t *testing.T) {
 				{Name: "test_tool", Description: "A test tool"},
 			},
 			existingSystem: "You are a helpful assistant.",
+			toolChoice:     nil,
 			wantContains: []string{
 				"<tools>",
 				"test_tool",
@@ -55,13 +58,35 @@ func TestGenerateToolSystemPrompt(t *testing.T) {
 			name:           "multiple tools",
 			tools:          []Tool{{Name: "tool_a"}, {Name: "tool_b"}},
 			existingSystem: "",
+			toolChoice:     nil,
 			wantContains:   []string{"tool_a", "tool_b"},
+		},
+		{
+			name:           "tool_choice any",
+			tools:          []Tool{{Name: "my_tool"}},
+			existingSystem: "",
+			toolChoice:     &ToolChoice{Type: "any"},
+			wantContains:   []string{"MANDATORY", "MUST call one of these tools"},
+		},
+		{
+			name:           "tool_choice specific tool",
+			tools:          []Tool{{Name: "specific_tool"}, {Name: "other_tool"}},
+			existingSystem: "",
+			toolChoice:     &ToolChoice{Type: "tool", Name: "specific_tool"},
+			wantContains:   []string{"MANDATORY", `MUST call the "specific_tool" tool`},
+		},
+		{
+			name:           "tool_choice auto",
+			tools:          []Tool{{Name: "my_tool"}},
+			existingSystem: "",
+			toolChoice:     &ToolChoice{Type: "auto"},
+			wantContains:   []string{"If you can answer without tools"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := GenerateToolSystemPrompt(tt.tools, tt.existingSystem)
+			result := GenerateToolSystemPrompt(tt.tools, tt.existingSystem, tt.toolChoice)
 			for _, want := range tt.wantContains {
 				if !strings.Contains(result, want) {
 					t.Errorf("GenerateToolSystemPrompt() missing %q\nGot: %s", want, result)
@@ -420,6 +445,163 @@ func TestHasToolResultInMessages(t *testing.T) {
 	}
 }
 
+func TestGenerateThinkingPrompt(t *testing.T) {
+	tests := []struct {
+		name         string
+		thinking     *ThinkingConfig
+		existing     string
+		wantContains []string
+		wantEmpty    bool
+	}{
+		{
+			name:      "nil thinking config",
+			thinking:  nil,
+			existing:  "Be helpful",
+			wantEmpty: false,
+		},
+		{
+			name:     "disabled thinking",
+			thinking: &ThinkingConfig{Type: "disabled"},
+			existing: "Be helpful",
+		},
+		{
+			name:     "enabled thinking",
+			thinking: &ThinkingConfig{Type: "enabled", BudgetTokens: 5000},
+			existing: "",
+			wantContains: []string{
+				"<thinking>",
+				"reasoning",
+				"MUST show",
+			},
+		},
+		{
+			name:     "enabled with existing system",
+			thinking: &ThinkingConfig{Type: "enabled"},
+			existing: "You are a math tutor",
+			wantContains: []string{
+				"<thinking>",
+				"---",
+				"You are a math tutor",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := GenerateThinkingPrompt(tt.thinking, tt.existing)
+
+			if tt.thinking == nil || tt.thinking.Type != "enabled" {
+				// Should return existing system unchanged
+				if result != tt.existing {
+					t.Errorf("GenerateThinkingPrompt() = %q, want %q", result, tt.existing)
+				}
+				return
+			}
+
+			for _, want := range tt.wantContains {
+				if !strings.Contains(result, want) {
+					t.Errorf("GenerateThinkingPrompt() missing %q\nGot: %s", want, result)
+				}
+			}
+		})
+	}
+}
+
+func TestParseThinkingBlocks(t *testing.T) {
+	tests := []struct {
+		name         string
+		response     string
+		wantThinking string
+		wantAnswer   string
+		wantFound    bool
+	}{
+		{
+			name:         "with thinking block",
+			response:     "<thinking>\nLet me analyze this...\n</thinking>\n\nThe answer is 42.",
+			wantThinking: "Let me analyze this...",
+			wantAnswer:   "The answer is 42.",
+			wantFound:    true,
+		},
+		{
+			name:         "no thinking block",
+			response:     "The answer is simply 42.",
+			wantThinking: "",
+			wantAnswer:   "The answer is simply 42.",
+			wantFound:    false,
+		},
+		{
+			name:         "incomplete thinking block",
+			response:     "<thinking>Started but never closed",
+			wantThinking: "",
+			wantAnswer:   "<thinking>Started but never closed",
+			wantFound:    false,
+		},
+		{
+			name:         "empty thinking block",
+			response:     "<thinking></thinking>Final answer here",
+			wantThinking: "",
+			wantAnswer:   "Final answer here",
+			wantFound:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			thinking, answer, found := ParseThinkingBlocks(tt.response)
+
+			if found != tt.wantFound {
+				t.Errorf("ParseThinkingBlocks() found = %v, want %v", found, tt.wantFound)
+			}
+
+			if thinking != tt.wantThinking {
+				t.Errorf("ParseThinkingBlocks() thinking = %q, want %q", thinking, tt.wantThinking)
+			}
+
+			if answer != tt.wantAnswer {
+				t.Errorf("ParseThinkingBlocks() answer = %q, want %q", answer, tt.wantAnswer)
+			}
+		})
+	}
+}
+
+func TestHasThinkingEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		req  AnthropicRequest
+		want bool
+	}{
+		{
+			name: "no thinking config",
+			req:  AnthropicRequest{Model: "claude-sonnet-4-20250514"},
+			want: false,
+		},
+		{
+			name: "thinking disabled",
+			req: AnthropicRequest{
+				Model:    "claude-sonnet-4-20250514",
+				Thinking: &ThinkingConfig{Type: "disabled"},
+			},
+			want: false,
+		},
+		{
+			name: "thinking enabled",
+			req: AnthropicRequest{
+				Model:    "claude-sonnet-4-20250514",
+				Thinking: &ThinkingConfig{Type: "enabled", BudgetTokens: 10000},
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := HasThinkingEnabled(tt.req); got != tt.want {
+				t.Errorf("HasThinkingEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestToolCallJSON_Serialization(t *testing.T) {
 	// Test that the tool use response serializes correctly for SDK consumption
 	calls := []ParsedToolCall{
@@ -455,6 +637,178 @@ func TestToolCallJSON_Serialization(t *testing.T) {
 	for _, field := range requiredFields {
 		if !strings.Contains(jsonStr, field) {
 			t.Errorf("JSON missing required field: %s\nGot: %s", field, jsonStr)
+		}
+	}
+}
+
+func TestShouldUseToolSchema(t *testing.T) {
+	tests := []struct {
+		name       string
+		toolChoice *ToolChoice
+		want       bool
+	}{
+		{
+			name:       "nil tool choice",
+			toolChoice: nil,
+			want:       false,
+		},
+		{
+			name:       "auto tool choice",
+			toolChoice: &ToolChoice{Type: "auto"},
+			want:       false,
+		},
+		{
+			name:       "any tool choice",
+			toolChoice: &ToolChoice{Type: "any"},
+			want:       true,
+		},
+		{
+			name:       "specific tool choice",
+			toolChoice: &ToolChoice{Type: "tool", Name: "get_weather"},
+			want:       true,
+		},
+		{
+			name:       "empty type",
+			toolChoice: &ToolChoice{Type: ""},
+			want:       false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ShouldUseToolSchema(tt.toolChoice); got != tt.want {
+				t.Errorf("ShouldUseToolSchema() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGenerateToolUseSchema(t *testing.T) {
+	tests := []struct {
+		name       string
+		tools      []Tool
+		toolChoice *ToolChoice
+		wantNames  []string // Expected tool names in enum
+	}{
+		{
+			name: "multiple tools with any choice",
+			tools: []Tool{
+				{Name: "get_weather"},
+				{Name: "calculate"},
+			},
+			toolChoice: &ToolChoice{Type: "any"},
+			wantNames:  []string{"get_weather", "calculate"},
+		},
+		{
+			name: "specific tool choice",
+			tools: []Tool{
+				{Name: "get_weather"},
+				{Name: "calculate"},
+				{Name: "search"},
+			},
+			toolChoice: &ToolChoice{Type: "tool", Name: "calculate"},
+			wantNames:  []string{"calculate"}, // Only the specific tool
+		},
+		{
+			name: "nil tool choice (fallback to all)",
+			tools: []Tool{
+				{Name: "tool_a"},
+				{Name: "tool_b"},
+			},
+			toolChoice: nil,
+			wantNames:  []string{"tool_a", "tool_b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			schema := GenerateToolUseSchema(tt.tools, tt.toolChoice)
+
+			// Verify schema structure
+			if schema["type"] != "object" {
+				t.Errorf("schema type = %v, want 'object'", schema["type"])
+			}
+
+			props, ok := schema["properties"].(map[string]interface{})
+			if !ok {
+				t.Fatal("schema properties should be a map")
+			}
+
+			// Check type property
+			typeProps, ok := props["type"].(map[string]interface{})
+			if !ok {
+				t.Fatal("type property should be a map")
+			}
+			typeEnum, ok := typeProps["enum"].([]string)
+			if !ok || len(typeEnum) != 1 || typeEnum[0] != "tool_use" {
+				t.Errorf("type enum = %v, want ['tool_use']", typeEnum)
+			}
+
+			// Check name property
+			nameProps, ok := props["name"].(map[string]interface{})
+			if !ok {
+				t.Fatal("name property should be a map")
+			}
+			nameEnum, ok := nameProps["enum"].([]interface{})
+			if !ok {
+				t.Fatalf("name enum should be []interface{}, got %T", nameProps["enum"])
+			}
+
+			// Verify tool names in enum
+			if len(nameEnum) != len(tt.wantNames) {
+				t.Errorf("name enum length = %d, want %d", len(nameEnum), len(tt.wantNames))
+			}
+
+			for i, wantName := range tt.wantNames {
+				if i < len(nameEnum) && nameEnum[i] != wantName {
+					t.Errorf("name enum[%d] = %v, want %v", i, nameEnum[i], wantName)
+				}
+			}
+
+			// Check required fields
+			required, ok := schema["required"].([]string)
+			if !ok {
+				t.Fatal("required should be []string")
+			}
+			if len(required) != 3 {
+				t.Errorf("required length = %d, want 3", len(required))
+			}
+
+			// Check additionalProperties
+			if schema["additionalProperties"] != false {
+				t.Error("additionalProperties should be false")
+			}
+		})
+	}
+}
+
+func TestGenerateToolUseSchema_JSONOutput(t *testing.T) {
+	// Test that the schema serializes to valid JSON
+	tools := []Tool{
+		{Name: "my_tool", Description: "A test tool"},
+	}
+	toolChoice := &ToolChoice{Type: "any"}
+
+	schema := GenerateToolUseSchema(tools, toolChoice)
+
+	jsonBytes, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("Failed to marshal schema: %v", err)
+	}
+
+	jsonStr := string(jsonBytes)
+
+	// Verify key parts of the JSON
+	expectedParts := []string{
+		`"type":"object"`,
+		`"tool_use"`,
+		`"my_tool"`,
+		`"additionalProperties":false`,
+	}
+
+	for _, part := range expectedParts {
+		if !strings.Contains(jsonStr, part) {
+			t.Errorf("JSON missing %q\nGot: %s", part, jsonStr)
 		}
 	}
 }

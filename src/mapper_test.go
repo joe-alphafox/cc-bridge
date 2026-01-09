@@ -192,6 +192,44 @@ func TestMapToolNames(t *testing.T) {
 			},
 			expected: []string{"Read", "Write", "Grep", "Glob"},
 		},
+		{
+			name: "anthropic bash tool by type",
+			tools: []Tool{
+				{Type: "bash_20250124", Name: "bash"},
+			},
+			expected: []string{"Bash"},
+		},
+		{
+			name: "anthropic text editor tool by type",
+			tools: []Tool{
+				{Type: "text_editor_20250124", Name: "str_replace_based_edit_tool"},
+			},
+			expected: []string{"Edit"},
+		},
+		{
+			name: "mixed anthropic and custom tools",
+			tools: []Tool{
+				{Type: "bash_20250124", Name: "bash"},
+				{Name: "read"},
+				{Type: "text_editor_20250124", Name: "str_replace_based_edit_tool"},
+			},
+			expected: []string{"Bash", "Read", "Edit"},
+		},
+		{
+			name: "anthropic tool type takes precedence",
+			tools: []Tool{
+				{Type: "bash_20250124", Name: "unknown_name"},
+			},
+			expected: []string{"Bash"},
+		},
+		{
+			name: "older anthropic tool versions",
+			tools: []Tool{
+				{Type: "bash_20241022", Name: "bash"},
+				{Type: "text_editor_20241022", Name: "str_replace_based_edit_tool"},
+			},
+			expected: []string{"Bash", "Edit"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -226,7 +264,7 @@ func TestBuildCLIArgs(t *testing.T) {
 				Model: "claude-sonnet-4-20250514",
 			},
 			streaming: false,
-			contains:  []string{"-p", "--model", "sonnet", "--output-format", "json"},
+			contains:  []string{"-p", "--model", "sonnet", "--output-format", "json", "--no-session-persistence", "--dangerously-skip-permissions"},
 			excludes:  []string{"stream-json", "--verbose"},
 		},
 		{
@@ -235,7 +273,7 @@ func TestBuildCLIArgs(t *testing.T) {
 				Model: "claude-sonnet-4-20250514",
 			},
 			streaming: true,
-			contains:  []string{"-p", "--model", "sonnet", "--output-format", "stream-json", "--verbose"},
+			contains:  []string{"-p", "--model", "sonnet", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--dangerously-skip-permissions"},
 			excludes:  []string{},
 		},
 		{
@@ -245,7 +283,8 @@ func TestBuildCLIArgs(t *testing.T) {
 				Temperature: &temp,
 			},
 			streaming: false,
-			contains:  []string{"--temperature", "0.70"},
+			contains:  []string{"-p", "--model", "sonnet"}, // temperature accepted but not passed (CLI doesn't support)
+			excludes:  []string{"--temperature"},
 		},
 		{
 			name: "with system prompt",
@@ -283,6 +322,94 @@ func TestBuildCLIArgs(t *testing.T) {
 			},
 			streaming: false,
 			contains:  []string{"--model", "haiku"},
+		},
+		{
+			name: "with structured output",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				OutputFormat: &OutputFormat{
+					Type: "json_schema",
+					Schema: map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"name": map[string]interface{}{"type": "string"},
+						},
+					},
+				},
+			},
+			streaming: false,
+			contains:  []string{"--json-schema"},
+		},
+		{
+			name: "metadata is accepted",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				Metadata: map[string]interface{}{
+					"user_id": "test123",
+				},
+			},
+			streaming: false,
+			contains:  []string{"-p", "--model", "sonnet"},
+			excludes:  []string{"metadata", "user_id"}, // Metadata is accepted but not passed
+		},
+		{
+			name: "tool_choice any adds json schema",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				Tools: []Tool{
+					{Name: "get_weather"},
+				},
+				ToolChoice: &ToolChoice{Type: "any"},
+			},
+			streaming: false,
+			contains:  []string{"--json-schema"},
+		},
+		{
+			name: "tool_choice specific tool adds json schema",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				Tools: []Tool{
+					{Name: "get_weather"},
+					{Name: "calculate"},
+				},
+				ToolChoice: &ToolChoice{Type: "tool", Name: "calculate"},
+			},
+			streaming: false,
+			contains:  []string{"--json-schema"},
+		},
+		{
+			name: "tool_choice auto does not add json schema",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				Tools: []Tool{
+					{Name: "get_weather"},
+				},
+				ToolChoice: &ToolChoice{Type: "auto"},
+			},
+			streaming: false,
+			contains:  []string{"-p", "--model", "sonnet"},
+			excludes:  []string{"--json-schema"},
+		},
+		{
+			name: "user output_format takes precedence over tool schema",
+			req: AnthropicRequest{
+				Model: "claude-sonnet-4-20250514",
+				Tools: []Tool{
+					{Name: "get_weather"},
+				},
+				ToolChoice: &ToolChoice{Type: "any"},
+				OutputFormat: &OutputFormat{
+					Type: "json_schema",
+					Schema: map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"result": map[string]interface{}{"type": "string"},
+						},
+					},
+				},
+			},
+			streaming: false,
+			contains:  []string{"--json-schema"},
 		},
 	}
 

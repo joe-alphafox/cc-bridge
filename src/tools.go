@@ -25,24 +25,72 @@ func generateToolID() string {
 }
 
 // GenerateToolSystemPrompt creates the system prompt for tool use emulation
-func GenerateToolSystemPrompt(tools []Tool, existingSystem string) string {
+func GenerateToolSystemPrompt(tools []Tool, existingSystem string, toolChoice *ToolChoice) string {
 	toolsJSON, _ := json.MarshalIndent(tools, "", "  ")
 
+	// Collect valid tool names for the prompt
+	var toolNames []string
+	for _, t := range tools {
+		toolNames = append(toolNames, t.Name)
+	}
+	toolNamesList := strings.Join(toolNames, ", ")
+
+	// Base tool instructions with explicit format
 	toolPrompt := fmt.Sprintf(`You have access to the following tools:
 
 <tools>
 %s
 </tools>
 
-IMPORTANT - Tool Calling Instructions:
-When you need to use a tool, respond with ONLY this JSON format (nothing else):
-{"type":"tool_use","name":"TOOL_NAME","input":{...}}
+CRITICAL - Tool Calling Format:
+When using a tool, you MUST output EXACTLY this JSON structure:
+{"type":"tool_use","name":"<TOOL_NAME>","input":{<PARAMETERS>}}
+
+Valid tool names: %s
+
+Example for a tool named "get_weather" with parameter "location":
+{"type":"tool_use","name":"get_weather","input":{"location":"Tokyo"}}`, string(toolsJSON), toolNamesList)
+
+	// Add tool_choice specific instructions
+	if toolChoice != nil {
+		switch toolChoice.Type {
+		case "any":
+			toolPrompt += fmt.Sprintf(`
+
+MANDATORY REQUIREMENT:
+- You MUST call one of these tools: %s
+- Output ONLY the JSON object, nothing else
+- Do NOT include any text before or after the JSON
+- Do NOT use markdown code blocks`, toolNamesList)
+		case "tool":
+			if toolChoice.Name != "" {
+				toolPrompt += fmt.Sprintf(`
+
+MANDATORY REQUIREMENT:
+- You MUST call the "%s" tool
+- Output ONLY the JSON object with "name":"%s"
+- Do NOT include any text before or after the JSON
+- Do NOT use markdown code blocks`, toolChoice.Name, toolChoice.Name)
+			}
+		default: // "auto" or unspecified
+			toolPrompt += `
 
 Rules:
-1. Output ONLY the JSON. No other text before or after.
-2. Stop immediately after the JSON. Wait for the tool result.
-3. If you can answer without using tools, respond normally with text.
-4. Only use tools from the list above.`, string(toolsJSON))
+1. If a tool is needed, output ONLY the JSON object (no text, no code blocks)
+2. If you can answer without tools, respond with normal text
+3. Never mix tool calls with text in the same response
+4. Stop immediately after the JSON object`
+		}
+	} else {
+		// Default behavior (auto)
+		toolPrompt += `
+
+Rules:
+1. If a tool is needed, output ONLY the JSON object (no text, no code blocks)
+2. If you can answer without tools, respond with normal text
+3. Never mix tool calls with text in the same response
+4. Stop immediately after the JSON object`
+	}
 
 	if existingSystem != "" {
 		return toolPrompt + "\n\n---\n\n" + existingSystem
@@ -174,6 +222,58 @@ func HasToolsInRequest(req AnthropicRequest) bool {
 	return len(req.Tools) > 0
 }
 
+// GenerateToolUseSchema creates a JSON schema to enforce valid tool_use output
+// This is used with --json-schema for mandatory tool calls (tool_choice: any/tool)
+func GenerateToolUseSchema(tools []Tool, toolChoice *ToolChoice) map[string]interface{} {
+	// Collect valid tool names
+	var toolNames []interface{}
+	for _, t := range tools {
+		// If specific tool is required, only allow that one
+		if toolChoice != nil && toolChoice.Type == "tool" && toolChoice.Name != "" {
+			if t.Name == toolChoice.Name {
+				toolNames = append(toolNames, t.Name)
+			}
+		} else {
+			toolNames = append(toolNames, t.Name)
+		}
+	}
+
+	// If no tools matched (shouldn't happen), allow any string
+	if len(toolNames) == 0 {
+		for _, t := range tools {
+			toolNames = append(toolNames, t.Name)
+		}
+	}
+
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"type": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"tool_use"},
+			},
+			"name": map[string]interface{}{
+				"type": "string",
+				"enum": toolNames,
+			},
+			"input": map[string]interface{}{
+				"type": "object",
+			},
+		},
+		"required":             []string{"type", "name", "input"},
+		"additionalProperties": false,
+	}
+}
+
+// ShouldUseToolSchema returns true if we should use JSON schema for tool calls
+func ShouldUseToolSchema(toolChoice *ToolChoice) bool {
+	if toolChoice == nil {
+		return false
+	}
+	// Use schema enforcement for mandatory tool calls
+	return toolChoice.Type == "any" || toolChoice.Type == "tool"
+}
+
 // HasToolResultInMessages checks if messages contain tool_result blocks
 func HasToolResultInMessages(messages []Message) bool {
 	for _, msg := range messages {
@@ -188,4 +288,91 @@ func HasToolResultInMessages(messages []Message) bool {
 		}
 	}
 	return false
+}
+
+// GenerateThinkingPrompt creates a system prompt that simulates extended thinking
+func GenerateThinkingPrompt(thinking *ThinkingConfig, existingSystem string) string {
+	if thinking == nil || thinking.Type != "enabled" {
+		return existingSystem
+	}
+
+	thinkingPrompt := `IMPORTANT: Before answering, you MUST show your reasoning process.
+
+Format your response as follows:
+1. First, wrap your thinking/reasoning in <thinking> tags
+2. Then provide your final answer after the thinking block
+
+Example format:
+<thinking>
+[Your step-by-step reasoning here...]
+</thinking>
+
+[Your final answer here]
+
+Rules:
+- Always include <thinking> tags with your reasoning process
+- Be thorough in your thinking - consider multiple angles
+- The thinking section should be substantive, not just a summary
+- After thinking, provide a clear, direct answer`
+
+	if existingSystem != "" {
+		return thinkingPrompt + "\n\n---\n\n" + existingSystem
+	}
+	return thinkingPrompt
+}
+
+// ParseThinkingBlocks extracts thinking content from response
+func ParseThinkingBlocks(response string) (thinking string, answer string, hasThinking bool) {
+	// Look for <thinking>...</thinking> blocks
+	startTag := "<thinking>"
+	endTag := "</thinking>"
+
+	startIdx := strings.Index(response, startTag)
+	if startIdx == -1 {
+		return "", response, false
+	}
+
+	endIdx := strings.Index(response, endTag)
+	if endIdx == -1 {
+		return "", response, false
+	}
+
+	thinking = strings.TrimSpace(response[startIdx+len(startTag) : endIdx])
+
+	// Get the content after the thinking block
+	afterThinking := strings.TrimSpace(response[endIdx+len(endTag):])
+
+	return thinking, afterThinking, true
+}
+
+// FormatThinkingResponse creates an Anthropic response with thinking blocks
+func FormatThinkingResponse(thinking, answer string, req AnthropicRequest, usage Usage) *AnthropicResponse {
+	content := []ContentBlock{}
+
+	if thinking != "" {
+		content = append(content, ContentBlock{
+			Type:     "thinking",
+			Thinking: thinking,
+		})
+	}
+
+	content = append(content, ContentBlock{
+		Type: "text",
+		Text: answer,
+	})
+
+	return &AnthropicResponse{
+		ID:         generateMessageID(),
+		Type:       "message",
+		Role:       "assistant",
+		Content:    content,
+		Model:      req.Model,
+		StopReason: "end_turn",
+		Usage:      usage,
+	}
+}
+
+// HasThinkingEnabled checks if thinking is enabled in the request
+func HasThinkingEnabled(req AnthropicRequest) bool {
+	return req.Thinking != nil && req.Thinking.Type == "enabled"
 }
