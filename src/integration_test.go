@@ -350,3 +350,189 @@ func TestIntegration_DifferentModels(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegration_ToolUse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(handleMessages))
+	defer server.Close()
+
+	// Request with a tool that Claude should want to use
+	reqBody := `{
+		"model": "claude-haiku-3-5-20241022",
+		"messages": [{"role": "user", "content": "What is 25 * 17? Use the calculator tool to compute this."}],
+		"tools": [{
+			"name": "calculator",
+			"description": "Performs arithmetic calculations. Use this for any math.",
+			"input_schema": {
+				"type": "object",
+				"properties": {
+					"expression": {
+						"type": "string",
+						"description": "The math expression to evaluate, e.g. '25 * 17'"
+					}
+				},
+				"required": ["expression"]
+			}
+		}],
+		"max_tokens": 200
+	}`
+
+	resp, err := http.Post(
+		server.URL+"/v1/messages",
+		"application/json",
+		strings.NewReader(reqBody),
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want %d, body: %s", resp.StatusCode, http.StatusOK, body)
+	}
+
+	var anthropicResp AnthropicResponse
+	if err := json.NewDecoder(resp.Body).Decode(&anthropicResp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	// Verify response structure
+	if anthropicResp.Type != "message" {
+		t.Errorf("type = %q, want %q", anthropicResp.Type, "message")
+	}
+	if anthropicResp.Role != "assistant" {
+		t.Errorf("role = %q, want %q", anthropicResp.Role, "assistant")
+	}
+
+	// Check if we got a tool_use response
+	if anthropicResp.StopReason == "tool_use" {
+		// This is the expected path - Claude decided to use the tool
+		if len(anthropicResp.Content) == 0 {
+			t.Fatal("content is empty for tool_use response")
+		}
+
+		block := anthropicResp.Content[0]
+		if block.Type != "tool_use" {
+			t.Errorf("content[0].type = %q, want %q", block.Type, "tool_use")
+		}
+		if block.Name != "calculator" {
+			t.Errorf("content[0].name = %q, want %q", block.Name, "calculator")
+		}
+		if block.ID == "" {
+			t.Error("content[0].id should not be empty")
+		}
+		if block.Input == nil {
+			t.Error("content[0].input should not be nil")
+		}
+
+		t.Logf("Tool use response: name=%s, id=%s, input=%v", block.Name, block.ID, block.Input)
+	} else if anthropicResp.StopReason == "end_turn" {
+		// Claude might answer directly - check if it's a reasonable response
+		if len(anthropicResp.Content) > 0 && anthropicResp.Content[0].Type == "text" {
+			t.Logf("Claude answered directly instead of using tool: %s", anthropicResp.Content[0].Text)
+			// Not a failure, just informational - model behavior can vary
+		}
+	} else {
+		t.Errorf("unexpected stop_reason = %q, want 'tool_use' or 'end_turn'", anthropicResp.StopReason)
+	}
+}
+
+func TestIntegration_ToolUseStreaming(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(handleMessages))
+	defer server.Close()
+
+	// Request with tool and streaming
+	reqBody := `{
+		"model": "claude-haiku-3-5-20241022",
+		"messages": [{"role": "user", "content": "Use the get_time tool to tell me the current time."}],
+		"tools": [{
+			"name": "get_time",
+			"description": "Gets the current time. Always use this when asked about time.",
+			"input_schema": {
+				"type": "object",
+				"properties": {},
+				"required": []
+			}
+		}],
+		"stream": true,
+		"max_tokens": 200
+	}`
+
+	client := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Post(
+		server.URL+"/v1/messages",
+		"application/json",
+		strings.NewReader(reqBody),
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want %d, body: %s", resp.StatusCode, http.StatusOK, body)
+	}
+
+	// Verify content type
+	ct := resp.Header.Get("Content-Type")
+	if ct != "text/event-stream" {
+		t.Errorf("Content-Type = %q, want %q", ct, "text/event-stream")
+	}
+
+	// Parse SSE events
+	scanner := bufio.NewScanner(resp.Body)
+	events := make(map[string]int)
+	var stopReason string
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event: ") {
+			eventType := strings.TrimPrefix(line, "event: ")
+			events[eventType]++
+		}
+		if strings.HasPrefix(line, "data: ") {
+			data := strings.TrimPrefix(line, "data: ")
+			// Check for stop_reason in message_delta
+			if strings.Contains(data, "stop_reason") {
+				var deltaEvent struct {
+					Delta struct {
+						StopReason string `json:"stop_reason"`
+					} `json:"delta"`
+				}
+				if json.Unmarshal([]byte(data), &deltaEvent) == nil && deltaEvent.Delta.StopReason != "" {
+					stopReason = deltaEvent.Delta.StopReason
+				}
+			}
+		}
+	}
+
+	// Verify required events were sent
+	requiredEvents := []string{
+		"message_start",
+		"content_block_start",
+		"message_delta",
+		"message_stop",
+	}
+
+	for _, evt := range requiredEvents {
+		if events[evt] == 0 {
+			t.Errorf("missing event: %s", evt)
+		}
+	}
+
+	t.Logf("SSE events received: %v, stop_reason: %s", events, stopReason)
+
+	// Either tool_use or end_turn is acceptable
+	if stopReason != "" && stopReason != "tool_use" && stopReason != "end_turn" {
+		t.Errorf("unexpected stop_reason = %q", stopReason)
+	}
+}
