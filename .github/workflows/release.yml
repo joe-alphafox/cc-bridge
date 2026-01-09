@@ -1,0 +1,106 @@
+name: Build and Release
+
+on:
+  # Manual trigger
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g., v1.0.0)'
+        required: true
+        type: string
+
+  # On merge to main from develop
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Run tests
+        run: go test -v ./src/...
+
+      - name: Build binaries
+        run: |
+          mkdir -p build
+
+          # Darwin (macOS)
+          GOOS=darwin GOARCH=amd64 go build -o build/ccbridge-darwin-amd64 ./src
+          GOOS=darwin GOARCH=arm64 go build -o build/ccbridge-darwin-arm64 ./src
+
+          # Linux
+          GOOS=linux GOARCH=amd64 go build -o build/ccbridge-linux-amd64 ./src
+          GOOS=linux GOARCH=arm64 go build -o build/ccbridge-linux-arm64 ./src
+
+          # Windows
+          GOOS=windows GOARCH=amd64 go build -o build/ccbridge-windows-amd64.exe ./src
+
+      - name: Create checksums
+        run: |
+          cd build
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            # Auto-generate version from date and short SHA
+            echo "version=v0.0.0-$(date +%Y%m%d)-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ccbridge-${{ steps.version.outputs.version }}
+          path: build/*
+
+      - name: Create Release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version }}
+          name: CC-Bridge ${{ inputs.version }}
+          body: |
+            ## CC-Bridge ${{ inputs.version }}
+
+            Anthropic API-compatible bridge using Claude CLI.
+
+            ### Downloads
+
+            | Platform | Architecture | File |
+            |----------|--------------|------|
+            | macOS | Intel (x64) | `ccbridge-darwin-amd64` |
+            | macOS | Apple Silicon (M1/M2/M3) | `ccbridge-darwin-arm64` |
+            | Linux | x64 | `ccbridge-linux-amd64` |
+            | Linux | ARM64 | `ccbridge-linux-arm64` |
+            | Windows | x64 | `ccbridge-windows-amd64.exe` |
+
+            ### Checksums
+
+            See `checksums.txt` for SHA256 checksums.
+
+            ### Quick Start
+
+            ```bash
+            # Download (example for macOS ARM64)
+            curl -L -o ccbridge https://github.com/${{ github.repository }}/releases/download/${{ inputs.version }}/ccbridge-darwin-arm64
+            chmod +x ccbridge
+            ./ccbridge
+            ```
+          files: |
+            build/*
+          draft: false
+          prerelease: false
