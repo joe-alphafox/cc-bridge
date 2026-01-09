@@ -50,37 +50,37 @@ Claude Code and cannot be used for other API requests.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Client Application                        │
-│                 (Anthropic SDK, any language)                │
-│                                                              │
+│                    Client Application                       │
+│                 (Anthropic SDK, any language)               │
+│                                                             │
 │   const client = new Anthropic({                            │
-│     apiKey: "dummy",                                         │
-│     baseURL: "http://localhost:8321"                         │
-│   });                                                        │
-└────────────────────────┬─────────────────────────────────────┘
+│     apiKey: "dummy",                                        │
+│     baseURL: "http://localhost:8321"                        │
+│   });                                                       │
+└────────────────────────┬────────────────────────────────────┘
                          │ HTTP POST /v1/messages
                          │ (Anthropic API format)
                          ▼
 ┌─────────────────────────────────────────────────────────────┐
-│               CC-Bridge (Go HTTP Server)                     │
-│                                                              │
+│               CC-Bridge (Go HTTP Server)                    │
+│                                                             │
 │  1. Parse Anthropic request                                 │
 │  2. Map to claude -p flags                                  │
 │  3. Process vision/documents (extract to temp files)        │
 │  4. Spawn CLI process                                       │
 │  5. Parse CLI output                                        │
 │  6. Return Anthropic response                               │
-└────────────────────────┬─────────────────────────────────────┘
+└────────────────────────┬────────────────────────────────────┘
                          │ spawn process
                          │ claude -p --output-format json
                          ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                Claude Code CLI (official)                    │
-│                                                              │
+│                Claude Code CLI (official)                   │
+│                                                             │
 │  Handles OAuth/API key authentication                       │
 │  Uses user's Claude Pro/Max subscription                    │
 │  100% legitimate, no hacks                                  │
-└────────────────────────┬─────────────────────────────────────┘
+└────────────────────────┬────────────────────────────────────┘
                          │ OAuth or API key
                          ▼
                   Anthropic API (official)
