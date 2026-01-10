@@ -277,7 +277,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Point your Anthropic SDK to:
         http://localhost:\(currentPort)
 
-        GitHub: github.com/yourusername/cc-bridge
+        GitHub: github.com/ranaroussi/ccbridge
+
+        This project is not affiliated with, endorsed by, or sponsored by Anthropic. Use at your own risk and ensure compliance with all applicable terms of service.
         """
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
@@ -285,7 +287,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
-            if let url = URL(string: "https://github.com/yourusername/cc-bridge") {
+            if let url = URL(string: "https://github.com/ranaroussi/ccbridge") {
                 NSWorkspace.shared.open(url)
             }
         }
