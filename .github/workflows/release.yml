@@ -1,97 +1,102 @@
-name: Build and Release
+name: Release
 
 on:
-  # Manual trigger with version
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version tag (e.g., v1.0.0)'
+      bump:
+        description: 'Version bump type'
         required: true
-        type: string
-
-  # On push to main (creates dev release)
-  push:
-    branches:
-      - main
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 jobs:
-  # Build Go binaries for all platforms
-  build-binaries:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+  release:
+    runs-on: macos-14
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.21'
 
-      - name: Determine version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=v0.0.0-$(date +%Y%m%d)-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-          fi
-
+      # Step 1: Run tests
       - name: Run tests
         run: go test -v ./src/...
 
+      # Step 2: Bump version
+      - name: Bump version
+        id: version
+        run: |
+          # Read current version
+          CURRENT=$(cat VERSION)
+          echo "Current version: $CURRENT"
+
+          # Parse version parts
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+
+          # Bump based on input
+          case "${{ inputs.bump }}" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            patch)
+              PATCH=$((PATCH + 1))
+              ;;
+          esac
+
+          NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          echo "New version: $NEW_VERSION"
+
+          # Write new version
+          echo "$NEW_VERSION" > VERSION
+
+          # Export for later steps
+          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "tag=v$NEW_VERSION" >> $GITHUB_OUTPUT
+
+      # Step 3: Build Go binaries for all platforms
       - name: Build binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p build
+          LDFLAGS="-X main.Version=$VERSION"
 
           # Darwin (macOS)
-          GOOS=darwin GOARCH=amd64 go build -o build/ccbridge-darwin-amd64 ./src
-          GOOS=darwin GOARCH=arm64 go build -o build/ccbridge-darwin-arm64 ./src
+          GOOS=darwin GOARCH=amd64 go build -ldflags "$LDFLAGS" -o build/ccbridge-darwin-amd64 ./src
+          GOOS=darwin GOARCH=arm64 go build -ldflags "$LDFLAGS" -o build/ccbridge-darwin-arm64 ./src
 
           # Linux
-          GOOS=linux GOARCH=amd64 go build -o build/ccbridge-linux-amd64 ./src
-          GOOS=linux GOARCH=arm64 go build -o build/ccbridge-linux-arm64 ./src
+          GOOS=linux GOARCH=amd64 go build -ldflags "$LDFLAGS" -o build/ccbridge-linux-amd64 ./src
+          GOOS=linux GOARCH=arm64 go build -ldflags "$LDFLAGS" -o build/ccbridge-linux-arm64 ./src
 
           # Windows
-          GOOS=windows GOARCH=amd64 go build -o build/ccbridge-windows-amd64.exe ./src
+          GOOS=windows GOARCH=amd64 go build -ldflags "$LDFLAGS" -o build/ccbridge-windows-amd64.exe ./src
 
       - name: Create checksums
         run: |
           cd build
-          sha256sum * > checksums.txt
+          shasum -a 256 * > checksums.txt
           cat checksums.txt
 
-      - name: Upload binary artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: binaries-${{ steps.version.outputs.version }}
-          path: build/*
-
-  # Build macOS app
-  build-macos-app:
-    runs-on: macos-14
-    needs: build-binaries
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.21'
-
-      - name: Download binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: binaries-${{ needs.build-binaries.outputs.version }}
-          path: build
-
-      - name: Make binaries executable
-        run: chmod +x build/*
-
+      # Step 4: Build macOS app
       - name: Build Swift app
         working-directory: app/macos
         run: swift build -c release
@@ -99,45 +104,30 @@ jobs:
       - name: Create app bundle
         working-directory: app/macos
         env:
-          VERSION: ${{ needs.build-binaries.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: ./create-app-bundle.sh
 
       - name: Create DMG
         working-directory: app/macos
         run: make dmg
 
-      - name: Upload macOS app artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: CC-Bridge-macOS-${{ needs.build-binaries.outputs.version }}
-          path: app/macos/release/CC-Bridge.dmg
+      # Step 5: Commit version bump
+      - name: Commit version bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add VERSION
+          git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
+          git push
 
-  # Create GitHub Release
-  create-release:
-    runs-on: ubuntu-latest
-    needs: [build-binaries, build-macos-app]
-    if: github.event_name == 'workflow_dispatch'
-
-    steps:
-      - name: Download binary artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: binaries-${{ needs.build-binaries.outputs.version }}
-          path: binaries
-
-      - name: Download macOS app artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: CC-Bridge-macOS-${{ needs.build-binaries.outputs.version }}
-          path: macos-app
-
+      # Step 6: Create GitHub Release
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-binaries.outputs.version }}
-          name: CC-Bridge ${{ needs.build-binaries.outputs.version }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: CC Bridge ${{ steps.version.outputs.tag }}
           body: |
-            ## CC-Bridge ${{ needs.build-binaries.outputs.version }}
+            ## CC Bridge ${{ steps.version.outputs.tag }}
 
             Anthropic API-compatible bridge using Claude CLI.
 
@@ -164,15 +154,15 @@ jobs:
             #### Option 1: macOS App (Recommended for macOS users)
 
             1. Download `CC-Bridge.dmg`
-            2. Open the DMG and drag CC-Bridge to Applications
-            3. Launch CC-Bridge from Applications
+            2. Open the DMG and drag CC Bridge to Applications
+            3. Launch CC Bridge from Applications
             4. The server starts automatically in the menu bar
 
             #### Option 2: Command-Line Binary
 
             ```bash
             # Download (example for macOS ARM64)
-            curl -L -o ccbridge https://github.com/${{ github.repository }}/releases/download/${{ needs.build-binaries.outputs.version }}/ccbridge-darwin-arm64
+            curl -L -o ccbridge https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag }}/ccbridge-darwin-arm64
             chmod +x ccbridge
             ./ccbridge
             ```
@@ -198,22 +188,7 @@ jobs:
 
             **Disclaimer:** This project is not affiliated with, endorsed by, or sponsored by Anthropic. Use at your own risk and ensure compliance with all applicable terms of service.
           files: |
-            binaries/*
-            macos-app/CC-Bridge.dmg
+            build/*
+            app/macos/release/CC-Bridge.dmg
           draft: false
           prerelease: false
-
-  # Upload artifacts for non-release builds (push to main)
-  upload-dev-artifacts:
-    runs-on: ubuntu-latest
-    needs: [build-binaries, build-macos-app]
-    if: github.event_name == 'push'
-
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-
-      - name: List artifacts
-        run: |
-          echo "Build artifacts:"
-          find . -type f -name "*" | head -50

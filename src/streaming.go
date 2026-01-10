@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -48,8 +47,8 @@ func handleStreamingRequest(w http.ResponseWriter, req AnthropicRequest, prompt 
 	// Build command arguments for streaming
 	args := buildCLIArgs(req, true, imageDirs)
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), CLITimeout)
+	// Create context (with optional timeout)
+	ctx, cancel := getCLIContext()
 	defer cancel()
 
 	// Create command

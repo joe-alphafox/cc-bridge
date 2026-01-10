@@ -123,12 +123,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
 
         // About
-        let aboutItem = NSMenuItem(title: "About CC-Bridge", action: #selector(showAbout), keyEquivalent: "")
+        let aboutItem = NSMenuItem(title: "About CC Bridge", action: #selector(showAbout), keyEquivalent: "")
         aboutItem.target = self
         menu.addItem(aboutItem)
 
         // Quit
-        let quitItem = NSMenuItem(title: "Quit CC-Bridge", action: #selector(quit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit CC Bridge", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -166,7 +166,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return image
         }
         // Fallback to SF Symbol
-        return NSImage(systemSymbolName: "network", accessibilityDescription: "CC-Bridge")
+        return NSImage(systemSymbolName: "network", accessibilityDescription: "CC Bridge")
     }
 
     // MARK: - Actions
@@ -182,18 +182,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func startServer() {
         serverManager.port = currentPort
         serverManager.start()
-        showNotification(title: "CC-Bridge Started", body: "Server running on port \(currentPort)")
+        showNotification(title: "CC Bridge Started", body: "Server running on port \(currentPort)")
     }
 
     private func stopServer() {
         serverManager.stop()
-        showNotification(title: "CC-Bridge Stopped", body: "Server has been stopped")
+        showNotification(title: "CC Bridge Stopped", body: "Server has been stopped")
     }
 
     @objc private func changePort() {
         let alert = NSAlert()
         alert.messageText = "Change Port"
-        alert.informativeText = "Enter the port number for CC-Bridge:"
+        alert.informativeText = "Enter the port number for CC Bridge:"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
@@ -246,7 +246,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let logs = serverManager.getLogs()
 
         let alert = NSAlert()
-        alert.messageText = "CC-Bridge Logs"
+        alert.messageText = "CC Bridge Logs"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Close")
         alert.addButton(withTitle: "Copy")
@@ -269,15 +269,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showAbout() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+
         let alert = NSAlert()
-        alert.messageText = "CC-Bridge"
+        alert.messageText = "CC Bridge"
         alert.informativeText = """
+        Version \(version)
+
         Anthropic API-compatible bridge using Claude CLI.
 
         Point your Anthropic SDK to:
         http://localhost:\(currentPort)
-
-        GitHub: github.com/ranaroussi/ccbridge
 
         This project is not affiliated with, endorsed by, or sponsored by Anthropic. Use at your own risk and ensure compliance with all applicable terms of service.
         """
@@ -287,7 +289,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
-            if let url = URL(string: "https://github.com/ranaroussi/ccbridge") {
+            if let url = URL(string: "https://github.com/ranaroussi/cc-bridge") {
                 NSWorkspace.shared.open(url)
             }
         }

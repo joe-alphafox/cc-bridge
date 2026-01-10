@@ -119,7 +119,7 @@ echo "Hello" | claude -p --model haiku --output-format json
 
 ```bash
 # Clone
-git clone https://github.com/ranaroussi/ccbridge.git
+git clone https://github.com/ranaroussi/cc-bridge.git
 cd cc-bridge
 
 # Build
@@ -234,7 +234,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
-| `CLAUDE_CLI_TIMEOUT` | `5m` | CLI execution timeout |
+| `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
 
 ---
 

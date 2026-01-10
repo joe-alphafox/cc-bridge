@@ -77,7 +77,7 @@ go version
 
 ```bash
 # Clone the repository
-git clone https://github.com/ranaroussi/ccbridge.git
+git clone https://github.com/ranaroussi/cc-bridge.git
 cd cc-bridge
 
 # Build
@@ -89,7 +89,7 @@ make build
 
 ### Option B: Download Binary
 
-Download a pre-built binary from the [Releases](https://github.com/ranaroussi/ccbridge/releases) page (if available).
+Download a pre-built binary from the [Releases](https://github.com/ranaroussi/cc-bridge/releases) page (if available).
 
 ---
 
@@ -134,7 +134,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
-| `CLAUDE_CLI_TIMEOUT` | `30m` | CLI execution timeout |
+| `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
 
 ---
 
@@ -536,7 +536,7 @@ make test-integration
 
 ## Getting Help
 
-- **Issues**: [GitHub Issues](https://github.com/ranaroussi/ccbridge/issues)
+- **Issues**: [GitHub Issues](https://github.com/ranaroussi/cc-bridge/issues)
 - **Claude CLI docs**: [code.claude.com](https://code.claude.com)
 - **Anthropic API docs**: [docs.anthropic.com](https://docs.anthropic.com)
 

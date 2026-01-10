@@ -15,7 +15,13 @@ func main() {
 	// Parse command-line flags
 	portFlag := flag.String("port", "", "Server port (default: 8321)")
 	hostFlag := flag.String("host", "", "Bind address (default: 0.0.0.0)")
+	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+
+	if *versionFlag {
+		log.Printf("CC Bridge %s", Version)
+		os.Exit(0)
+	}
 
 	// Priority: flag > env var > default
 	port := "8321"
@@ -68,7 +74,7 @@ func main() {
 	}()
 
 	// Start server
-	log.Printf("CC-Bridge starting on %s", addr)
+	log.Printf("CC Bridge %s starting on %s", Version, addr)
 	log.Printf("Debug mode: %v", debugMode)
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {

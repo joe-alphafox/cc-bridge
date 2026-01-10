@@ -15,8 +15,8 @@ var (
 	// CLIPath is the path to the claude CLI executable
 	CLIPath = getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
 
-	// CLITimeout is the maximum time to wait for CLI execution
-	CLITimeout = getEnvDuration("CLAUDE_CLI_TIMEOUT", 30*time.Minute)
+	// CLITimeout is the maximum time to wait for CLI execution (0 = no timeout)
+	CLITimeout = getEnvDuration("CLAUDE_CLI_TIMEOUT", 0)
 )
 
 // getEnvOrDefault returns the environment variable value or a default
@@ -37,13 +37,21 @@ func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 	return defaultVal
 }
 
+// getCLIContext returns a context with optional timeout (0 = no timeout)
+func getCLIContext() (context.Context, context.CancelFunc) {
+	if CLITimeout > 0 {
+		return context.WithTimeout(context.Background(), CLITimeout)
+	}
+	return context.WithCancel(context.Background())
+}
+
 // executeCLI runs the claude CLI and returns the response
 func executeCLI(req AnthropicRequest, prompt string, imageDirs []string) (*CLIResponse, error) {
 	// Build command arguments
 	args := buildCLIArgs(req, false, imageDirs)
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), CLITimeout)
+	// Create context (with optional timeout)
+	ctx, cancel := getCLIContext()
 	defer cancel()
 
 	// Create command

@@ -222,7 +222,7 @@ cc-bridge/
 | `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
-| `CLAUDE_CLI_TIMEOUT` | `30m` | CLI execution timeout |
+| `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
 
 ---
 
