@@ -1,7 +1,7 @@
 name: Build and Release
 
 on:
-  # Manual trigger
+  # Manual trigger with version
   workflow_dispatch:
     inputs:
       version:
@@ -9,14 +9,17 @@ on:
         required: true
         type: string
 
-  # On merge to main from develop
+  # On push to main (creates dev release)
   push:
     branches:
       - main
 
 jobs:
-  build:
+  # Build Go binaries for all platforms
+  build-binaries:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout code
@@ -26,6 +29,15 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.21'
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=v0.0.0-$(date +%Y%m%d)-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+          fi
 
       - name: Run tests
         run: go test -v ./src/...
@@ -51,34 +63,87 @@ jobs:
           sha256sum * > checksums.txt
           cat checksums.txt
 
-      - name: Determine version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            # Auto-generate version from date and short SHA
-            echo "version=v0.0.0-$(date +%Y%m%d)-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Upload artifacts
+      - name: Upload binary artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ccbridge-${{ steps.version.outputs.version }}
+          name: binaries-${{ steps.version.outputs.version }}
           path: build/*
 
+  # Build macOS app
+  build-macos-app:
+    runs-on: macos-14
+    needs: build-binaries
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries-${{ needs.build-binaries.outputs.version }}
+          path: build
+
+      - name: Make binaries executable
+        run: chmod +x build/*
+
+      - name: Build Swift app
+        working-directory: app/macos
+        run: swift build -c release
+
+      - name: Create app bundle
+        working-directory: app/macos
+        env:
+          VERSION: ${{ needs.build-binaries.outputs.version }}
+        run: ./create-app-bundle.sh
+
+      - name: Create DMG
+        working-directory: app/macos
+        run: make dmg
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CC-Bridge-macOS-${{ needs.build-binaries.outputs.version }}
+          path: app/macos/release/CC-Bridge.dmg
+
+  # Create GitHub Release
+  create-release:
+    runs-on: ubuntu-latest
+    needs: [build-binaries, build-macos-app]
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries-${{ needs.build-binaries.outputs.version }}
+          path: binaries
+
+      - name: Download macOS app artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CC-Bridge-macOS-${{ needs.build-binaries.outputs.version }}
+          path: macos-app
+
       - name: Create Release
-        if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.version }}
-          name: CC-Bridge ${{ inputs.version }}
+          tag_name: ${{ needs.build-binaries.outputs.version }}
+          name: CC-Bridge ${{ needs.build-binaries.outputs.version }}
           body: |
-            ## CC-Bridge ${{ inputs.version }}
+            ## CC-Bridge ${{ needs.build-binaries.outputs.version }}
 
             Anthropic API-compatible bridge using Claude CLI.
 
             ### Downloads
+
+            #### Command-Line Binary
 
             | Platform | Architecture | File |
             |----------|--------------|------|
@@ -88,19 +153,67 @@ jobs:
             | Linux | ARM64 | `ccbridge-linux-arm64` |
             | Windows | x64 | `ccbridge-windows-amd64.exe` |
 
+            #### macOS Menu Bar App
+
+            | Platform | File |
+            |----------|------|
+            | macOS (Universal) | `CC-Bridge.dmg` |
+
+            ### Quick Start
+
+            #### Option 1: macOS App (Recommended for macOS users)
+
+            1. Download `CC-Bridge.dmg`
+            2. Open the DMG and drag CC-Bridge to Applications
+            3. Launch CC-Bridge from Applications
+            4. The server starts automatically in the menu bar
+
+            #### Option 2: Command-Line Binary
+
+            ```bash
+            # Download (example for macOS ARM64)
+            curl -L -o ccbridge https://github.com/${{ github.repository }}/releases/download/${{ needs.build-binaries.outputs.version }}/ccbridge-darwin-arm64
+            chmod +x ccbridge
+            ./ccbridge
+            ```
+
+            ### Usage
+
+            Point your Anthropic SDK to the bridge:
+
+            ```python
+            import anthropic
+
+            client = anthropic.Anthropic(
+                api_key="dummy",
+                base_url="http://localhost:8321"
+            )
+            ```
+
             ### Checksums
 
             See `checksums.txt` for SHA256 checksums.
 
-            ### Quick Start
+            ---
 
-            ```bash
-            # Download (example for macOS ARM64)
-            curl -L -o ccbridge https://github.com/${{ github.repository }}/releases/download/${{ inputs.version }}/ccbridge-darwin-arm64
-            chmod +x ccbridge
-            ./ccbridge
-            ```
+            **Disclaimer:** This project is not affiliated with, endorsed by, or sponsored by Anthropic. Use at your own risk and ensure compliance with all applicable terms of service.
           files: |
-            build/*
+            binaries/*
+            macos-app/CC-Bridge.dmg
           draft: false
           prerelease: false
+
+  # Upload artifacts for non-release builds (push to main)
+  upload-dev-artifacts:
+    runs-on: ubuntu-latest
+    needs: [build-binaries, build-macos-app]
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+
+      - name: List artifacts
+        run: |
+          echo "Build artifacts:"
+          find . -type f -name "*" | head -50
