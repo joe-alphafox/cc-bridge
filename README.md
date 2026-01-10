@@ -5,33 +5,43 @@
 </p>
 
 <h2 align="center">
-Anthropic API-Compatible Claude CLI Bridge
+Local Claude Code CLI bridge
 </h2>
 
-
 <p align="center">
-<a href="https://github.com/ranaroussi/cc-bridge/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-28a745" style="max-width: 100%;"></a>
-<a href="http://x.com/intent/follow?screen_name=aroussi" rel="nofollow"><img alt="Follow on 𝕏" src="https://img.shields.io/badge/Follow-%F0%9D%95%8F/@aroussi-1c9bf0" style="max-width: 100%;"></a>
-<a href="https://github.com/ranaroussi/cc-bridge"><img alt="Star this repo" src="https://img.shields.io/github/stars/ranaroussi/cc-bridge.svg?style=social&amp;label=Star%20this%20repo&amp;maxAge=60" style="max-width: 100%;"></a></p>
+  <a href="https://github.com/ranaroussi/cc-bridge/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-28a745" style="max-width: 100%;"></a>
+  <a href="http://x.com/intent/follow?screen_name=aroussi" rel="nofollow"><img alt="Follow on 𝕏" src="https://img.shields.io/badge/Follow-%F0%9D%95%8F/@aroussi-1c9bf0" style="max-width: 100%;"></a>
+  <a href="https://github.com/ranaroussi/cc-bridge"><img alt="Star this repo" src="https://img.shields.io/github/stars/ranaroussi/cc-bridge.svg?style=social&amp;label=Star%20this%20repo&amp;maxAge=60" style="max-width: 100%;"></a>
 </p>
 
-<p align="center"><strong>100% Anthropic API compatibility using the official Claude Code CLI under the hood</strong></p>
+<p align="center"><strong>An experiment that uses Claude Code CLI (`claude -p`) and returns the output in Antropic API compatible format</strong></p>
 
 > [!CAUTION]
-> ## Use at Your Own Risk
+> ## Experimental - use at your own risk
 >
-> CC-Bridge is a personal tool that wraps the official Claude Code CLI. **The risk is not technical—it's about terms of service.**
+> **CC Bridge is a personal exploration project.** It is an unofficial wrapper around the **Claude Code CLI** intended for local experimentation, developer ergonomics, and integration testing.
 >
-> By using CC-Bridge, you route API requests through the Claude Code CLI using your Claude subscription or API credentials. Anthropic's terms of service may change, and using the CLI in unintended ways could potentially violate those terms.
->
-> **You are solely responsible for:**
-> - Ensuring your usage complies with [Anthropic's Terms of Service](https://www.anthropic.com/legal/consumer-terms)
-> - Any consequences resulting from your use of this tool
-> - Understanding this is an unofficial wrapper, not endorsed by Anthropic
+> - This project is **not affiliated with, endorsed by, or sponsored by Anthropic**.
+> - Anthropic’s terms, policies, and product behavior can change - you are responsible for ensuring your usage complies with the applicable terms and policies.
+> - If you need stable, supported programmatic access, use the official Anthropic API and credentials.
 >
 > See [USERGUIDE.md](USERGUIDE.md) for complete setup and usage instructions.
 
 ---
+
+## Why this exists
+
+I wanted a tiny sandbox to explore:
+
+- Using `claude -p` in automated developer workflows (pipes, scripts, CI-style steps)
+- Request/response shaping, streaming output, and robustness
+- Logging, retries, timeouts, and failure modes
+- How various developer tools behave when pointed at a local endpoint
+
+This repo is best thought of as **a fun experiment / prototype** - not a recommended integration pattern, and not a production system.
+
+---
+
 
 ## The Drama That Started It All
 
