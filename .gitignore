@@ -2,6 +2,7 @@
 build/
 cc-bridge
 ccbridge
+app/macos/release/
 
 # Claude Code session files
 .claude/
