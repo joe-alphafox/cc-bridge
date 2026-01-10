@@ -1,3 +1,3 @@
-module github.com/yourusername/cc-bridge
+module github.com/ranaroussi/ccbridge
 
 go 1.25.5

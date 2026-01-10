@@ -572,7 +572,7 @@ export CC_BRIDGE_HOST=0.0.0.0
 
 # Claude CLI
 export CLAUDE_CLI_PATH=claude  # or /usr/local/bin/claude
-export CLAUDE_CLI_TIMEOUT=300s
+export CLAUDE_CLI_TIMEOUT=30m
 
 # Debugging
 export CC_BRIDGE_DEBUG=true

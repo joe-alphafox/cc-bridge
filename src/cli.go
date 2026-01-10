@@ -16,7 +16,7 @@ var (
 	CLIPath = getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
 
 	// CLITimeout is the maximum time to wait for CLI execution
-	CLITimeout = getEnvDuration("CLAUDE_CLI_TIMEOUT", 5*time.Minute)
+	CLITimeout = getEnvDuration("CLAUDE_CLI_TIMEOUT", 30*time.Minute)
 )
 
 // getEnvOrDefault returns the environment variable value or a default
