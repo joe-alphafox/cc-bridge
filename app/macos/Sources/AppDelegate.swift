@@ -15,12 +15,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Settings
     private let portKey = "CCBridgePort"
     private let autoStartKey = "CCBridgeAutoStart"
+    private let hasLaunchedKey = "CCBridgeHasLaunched"
     private var currentPort: Int {
         get { UserDefaults.standard.integer(forKey: portKey).nonZero ?? 8321 }
         set { UserDefaults.standard.set(newValue, forKey: portKey) }
     }
     private var autoStartOnLaunch: Bool {
-        get { UserDefaults.standard.bool(forKey: autoStartKey) }
+        get {
+            // Default to true on first launch
+            if !UserDefaults.standard.bool(forKey: hasLaunchedKey) {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: autoStartKey)
+        }
         set { UserDefaults.standard.set(newValue, forKey: autoStartKey) }
     }
 
@@ -29,11 +36,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupServerManager()
 
-        // Auto-start if configured
+        // Auto-start if configured (defaults to true on first launch)
         if autoStartOnLaunch {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.startServer()
             }
+        }
+
+        // Mark that app has launched (for first-launch defaults)
+        if !UserDefaults.standard.bool(forKey: hasLaunchedKey) {
+            UserDefaults.standard.set(true, forKey: hasLaunchedKey)
+            // Also persist the default auto-start preference
+            UserDefaults.standard.set(true, forKey: autoStartKey)
         }
     }
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <g fill="#000" fill-rule="evenodd">
+    <!-- Vertical line -->
+    <rect x="7" y="1" width="2" height="14" rx="1"/>
+    <!-- Horizontal line -->
+    <rect x="1" y="7" width="14" height="2" rx="1"/>
+    <!-- Diagonal line top-left to bottom-right -->
+    <rect x="7" y="1" width="2" height="14" rx="1" transform="rotate(45 8 8)"/>
+    <!-- Diagonal line top-right to bottom-left -->
+    <rect x="7" y="1" width="2" height="14" rx="1" transform="rotate(-45 8 8)"/>
+  </g>
+</svg>
