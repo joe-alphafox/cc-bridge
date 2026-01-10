@@ -16,5 +16,16 @@
                  sparkle:edSignature="ERROR! Imported key must be 64 bytes or 96 bytes (for the older format) decoded. Instead it is 0 bytes decoded."
                  length="6343451"/>
     </item>
+    <item>
+      <title>Version 0.1.5</title>
+      <sparkle:version>29</sparkle:version>
+      <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <pubDate>Sat, 10 Jan 2026 01:47:29 +0000</pubDate>
+      <enclosure url="https://github.com/ranaroussi/cc-bridge/releases/download/v0.1.5/CC-Bridge.zip"
+                 type="application/octet-stream"
+                 sparkle:edSignature="ERROR! Imported key must be 64 bytes or 96 bytes (for the older format) decoded. Instead it is 0 bytes decoded."
+                 length="6343332"/>
+    </item>
   </channel>
 </rss>
