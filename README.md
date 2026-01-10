@@ -1,11 +1,23 @@
-# CC-Bridge: Anthropic API-Compatible Claude CLI Bridge
+# CC Bridge
 
-**100% Anthropic API compatibility using the official Claude Code CLI under the hood**
+<p align="center">
+  <img src="assets/icon.webp" width="128" height="128" alt="VibeProxy Icon">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+<h2 align="center">
+Anthropic API-Compatible Claude CLI Bridge
+</h2>
 
----
 
+<p align="center">
+<a href="https://github.com/automazeio/vibeproxy/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-28a745" style="max-width: 100%;"></a>
+<a href="http://x.com/intent/follow?screen_name=aroussi" rel="nofollow"><img alt="Follow on 𝕏" src="https://img.shields.io/badge/Follow-%F0%9D%95%8F/@aroussi-1c9bf0" style="max-width: 100%;"></a>
+<a href="https://github.com/automazeio/vibeproxy"><img alt="Star this repo" src="https://img.shields.io/github/stars/automazeio/vibeproxy.svg?style=social&amp;label=Star%20this%20repo&amp;maxAge=60" style="max-width: 100%;"></a></p>
+</p>
+
+<p align="center"><strong>100% Anthropic API compatibility using the official Claude Code CLI under the hood</strong></p>
+
+> [!CAUTION]
 > ## Use at Your Own Risk
 >
 > CC-Bridge is a personal tool that wraps the official Claude Code CLI. **The risk is not technical—it's about terms of service.**
@@ -21,43 +33,59 @@
 
 ---
 
-## Why CC-Bridge?
+## The Drama That Started It All
 
-Anthropic is shutting down third-party OAuth access. Apps using OAuth tokens directly now fail:
+<p align="center">
+  <img src="assets/tweet.webp" alt="The tweet that started it all" width="500"/>
+</p>
+
+One fateful day, developers everywhere woke up to find their OAuth tokens had been... *grounded*.
 
 ```
 LLM request rejected: This credential is only authorized for use with
 Claude Code and cannot be used for other API requests.
 ```
 
+The internet panicked. Coffee was spilled. Slack channels burned. Someone probably flipped a table.
+
+So I did what any reasonable developer would do: **I asked Claude to hack itself.**
+
+And it worked. From the ashes of broken OAuth tokens rose **CC-Bridge** — a scrappy little Go server that said:
+
+> "Fine. You want me to use Claude Code? I'll use Claude Code. *Maliciously compliantly.*"
+
 **CC-Bridge solves this** by wrapping the official Claude CLI:
 
 ```typescript
 // Before (direct Anthropic API - OAuth broken):
 const client = new Anthropic({
-  apiKey: "sk-ant-oat01-...",  // OAuth token - REJECTED
+  apiKey: "sk-ant-oat01-...",  // OAuth token - REJECTED 💀
   baseURL: "https://api.anthropic.com"
 });
 
-// After (CC-Bridge):
+// After (CC-Bridge - the smooth operator):
 const client = new Anthropic({
-  apiKey: "dummy",                     // Ignored by bridge
+  apiKey: "dummy",                     // Put whatever you want here, we don't care
   baseURL: "http://localhost:8321"     // Point to CC-Bridge
 });
 
-// Zero code changes needed! All SDK features work:
-await client.messages.create({ model, messages, ... });
+// Zero code changes needed! Your app doesn't even know the difference:
+await client.messages.create({ model, messages, ... });  // Just works™
 ```
 
 ---
 
 ## Features
 
-- **100% Anthropic API compatible** - Zero client code changes
-- **Streaming support** - Full SSE streaming
-- **All models** - Opus, Sonnet, Haiku
-- **System prompts** - Full support
-- **Graceful shutdown** - Handles SIGTERM properly
+What does this little bridge do? *Everything.*
+
+- **100% Anthropic API compatible** - Your existing code doesn't need to change a single character
+- **Streaming support** - Full SSE streaming, tokens arriving faster than you can read them
+- **All models** - Opus (for when you need big brain), Sonnet (the daily driver), Haiku (speed demon)
+- **Tool use** - Full tool use cycle with emulation that *actually works*
+- **Vision & PDFs** - Send images and documents, Claude sees all
+- **System prompts** - Full support, whisper sweet instructions to your AI
+- **Graceful shutdown** - Handles SIGTERM like a responsible adult
 
 ---
 
@@ -91,7 +119,7 @@ echo "Hello" | claude -p --model haiku --output-format json
 
 ```bash
 # Clone
-git clone https://github.com/yourusername/cc-bridge.git
+git clone https://github.com/ranaroussi/ccbridge.git
 cd cc-bridge
 
 # Build
@@ -157,15 +185,29 @@ message = client.messages.create(
 
 ## How It Works
 
+The secret sauce? We're just a very polite middleman.
+
 ```
 Your App (Anthropic SDK)
-    ↓ POST /v1/messages
+    │
+    │  "Hey Anthropic, here's my request!"
+    ↓
 CC-Bridge (Go HTTP Server)
-    ↓ spawn("claude", ["-p", ...])
-Claude CLI (Official)
-    ↓ OAuth or API Key
+    │
+    │  "Interesting... let me rephrase that for you"
+    ↓  spawn("claude", ["-p", ...])
+Claude CLI (Official, Blessed, Allowed™)
+    │
+    │  "One moment please..."
+    ↓
 Anthropic API
+    │
+    │  "Here's your response!"
+    ↓
+    🎉 Works perfectly
 ```
+
+**Key insight:** We're not fighting OAuth — we're letting the official CLI do what it's allowed to do.
 
 ---
 
@@ -304,10 +346,12 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 ## Limitations
 
-1. **Process overhead** - ~100-200ms latency per request from CLI spawning
-2. **Single-user** - No multi-tenant support
-3. **No session persistence** - Each request is independent (by design)
-4. **Sampling parameters ignored** - Temperature, top_p, top_k use Claude defaults
+Nothing's perfect (except maybe Claude). Here's the fine print:
+
+1. **Process overhead** - ~100-200ms latency per request from CLI spawning (a small price for freedom)
+2. **Single-user** - No multi-tenant support (it's a bridge, not a highway)
+3. **No session persistence** - Each request is independent (by design, we're stateless rebels)
+4. **Sampling parameters ignored** - Temperature, top_p, top_k use Claude defaults (the CLI doesn't expose these knobs)
 
 ---
 
@@ -408,4 +452,10 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ## Disclaimer
 
-This project is not affiliated with, endorsed by, or sponsored by Anthropic. Use at your own risk and ensure compliance with all applicable terms of service.
+This project is not affiliated with, endorsed by, or sponsored by Anthropic. We're just some developers who needed their OAuth tokens to work again and found a creative solution.
+
+Use at your own risk and ensure compliance with all applicable terms of service. We built this bridge, but you're the one crossing it.
+
+---
+
+*Built with ☕ and mild frustration. May your tokens flow freely.* ✨
