@@ -158,6 +158,44 @@ jobs:
           echo "Signature verification:"
           codesign --verify --deep --strict release/CC-Bridge.app 2>&1 || echo "Verification failed"
 
+      - name: Notarize app
+        working-directory: app/macos/release
+        run: |
+          # Create a ZIP for notarization
+          ditto -c -k --sequesterRsrc --keepParent "CC-Bridge.app" "CC-Bridge-notarize.zip"
+
+          # Submit for notarization
+          echo "Submitting app for notarization..."
+          SUBMIT_OUTPUT=$(xcrun notarytool submit "CC-Bridge-notarize.zip" \
+            --apple-id "${{ secrets.APPLE_ID }}" \
+            --team-id "${{ secrets.APPLE_TEAM_ID }}" \
+            --password "${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}" \
+            --wait --output-format json)
+
+          echo "$SUBMIT_OUTPUT"
+          SUBMISSION_ID=$(echo "$SUBMIT_OUTPUT" | jq -r '.id')
+          STATUS=$(echo "$SUBMIT_OUTPUT" | jq -r '.status')
+
+          # If it failed, get the detailed log
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "❌ Notarization failed with status: $STATUS"
+            echo "📋 Getting detailed log..."
+            xcrun notarytool log "$SUBMISSION_ID" \
+              --apple-id "${{ secrets.APPLE_ID }}" \
+              --team-id "${{ secrets.APPLE_TEAM_ID }}" \
+              --password "${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}"
+            exit 1
+          fi
+
+          # Staple the notarization ticket
+          echo "✅ Notarization succeeded! Stapling ticket..."
+          xcrun stapler staple "CC-Bridge.app"
+          xcrun stapler validate "CC-Bridge.app"
+          echo "✅ App successfully notarized and stapled!"
+
+          # Remove the notarization ZIP
+          rm "CC-Bridge-notarize.zip"
+
       - name: Create DMG
         working-directory: app/macos
         run: make dmg
