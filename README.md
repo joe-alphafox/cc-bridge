@@ -1,7 +1,7 @@
 # CC Bridge
 
 <p align="center">
-  <img src="assets/icon.webp" width="128" height="128" alt="VibeProxy Icon">
+  <img src="assets/icon.webp" width="128" height="128" alt="CC Bridge Icon">
 </p>
 
 <h2 align="center">
@@ -10,7 +10,7 @@ Anthropic API-Compatible Claude CLI Bridge
 
 
 <p align="center">
-<a href="https://github.com/automazeio/vibeproxy/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-28a745" style="max-width: 100%;"></a>
+<a href="https://github.com/ranaroussi/cc-bridge/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-28a745" style="max-width: 100%;"></a>
 <a href="http://x.com/intent/follow?screen_name=aroussi" rel="nofollow"><img alt="Follow on 𝕏" src="https://img.shields.io/badge/Follow-%F0%9D%95%8F/@aroussi-1c9bf0" style="max-width: 100%;"></a>
 <a href="https://github.com/ranaroussi/cc-bridge"><img alt="Star this repo" src="https://img.shields.io/github/stars/ranaroussi/cc-bridge.svg?style=social&amp;label=Star%20this%20repo&amp;maxAge=60" style="max-width: 100%;"></a></p>
 </p>
@@ -115,7 +115,39 @@ echo "Hello" | claude -p --model haiku --output-format json
 
 ---
 
-## Quick Start
+## Installation
+
+### Option 1: macOS Menu Bar App (Recommended for macOS)
+
+Download the latest DMG from [Releases](https://github.com/ranaroussi/cc-bridge/releases):
+
+1. Download `CC-Bridge.dmg`
+2. Open the DMG and drag CC Bridge to Applications
+3. Launch CC Bridge from Applications
+4. The server starts automatically in the menu bar (port 8321)
+
+The app is **signed and notarized** by Apple, so it runs without security warnings. Auto-updates are built-in via Sparkle.
+
+### Option 2: Pre-built Binaries
+
+Download binaries for your platform from [Releases](https://github.com/ranaroussi/cc-bridge/releases):
+
+| Platform | Architecture | File |
+|----------|--------------|------|
+| macOS | Intel (x64) | `ccbridge-darwin-amd64` |
+| macOS | Apple Silicon | `ccbridge-darwin-arm64` |
+| Linux | x64 | `ccbridge-linux-amd64` |
+| Linux | ARM64 | `ccbridge-linux-arm64` |
+| Windows | x64 | `ccbridge-windows-amd64.exe` |
+
+```bash
+# Example: macOS Apple Silicon
+curl -L -o ccbridge https://github.com/ranaroussi/cc-bridge/releases/latest/download/ccbridge-darwin-arm64
+chmod +x ccbridge
+./ccbridge
+```
+
+### Option 3: Build from Source
 
 ```bash
 # Clone
@@ -242,7 +274,7 @@ Environment variables are used as fallbacks when flags are not provided.
 
 ```
 cc-bridge/
-├── src/
+├── src/                   # Go HTTP server source
 │   ├── main.go            # HTTP server entry point
 │   ├── handler.go         # Request handlers
 │   ├── types.go           # Type definitions
@@ -250,7 +282,12 @@ cc-bridge/
 │   ├── mapper.go          # API params ↔ CLI flags
 │   ├── streaming.go       # SSE streaming support
 │   └── *_test.go          # Tests
+├── app/macos/             # macOS menu bar app (Swift)
+│   ├── Sources/           # Swift source files
+│   ├── Package.swift      # Swift package manifest
+│   └── create-app-bundle.sh  # App bundle creation script
 ├── build/                 # Compiled binaries (gitignored)
+├── appcast.xml            # Sparkle auto-update feed
 ├── Makefile               # Build commands
 ├── USERGUIDE.md           # Complete user guide
 ├── CLAUDE.md              # Development guide
