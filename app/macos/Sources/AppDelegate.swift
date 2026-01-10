@@ -1,10 +1,12 @@
 import Cocoa
 import LaunchAtLogin
 import UserNotifications
+import Sparkle
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var serverManager: ServerManager!
+    private let updaterController: SPUStandardUpdaterController
 
     // Menu items
     private var statusMenuItem: NSMenuItem!
@@ -29,6 +31,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return UserDefaults.standard.bool(forKey: autoStartKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: autoStartKey) }
+    }
+
+    override init() {
+        self.updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -119,6 +126,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let logsItem = NSMenuItem(title: "View Logs...", action: #selector(viewLogs), keyEquivalent: "l")
         logsItem.target = self
         menu.addItem(logsItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Check for Updates
+        let checkForUpdatesItem = NSMenuItem(title: "Check for Updates...", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "u")
+        checkForUpdatesItem.target = updaterController
+        menu.addItem(checkForUpdatesItem)
 
         menu.addItem(NSMenuItem.separator())
 

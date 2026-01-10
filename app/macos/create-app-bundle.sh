@@ -1,12 +1,27 @@
 #!/bin/bash
 set -e
 
+# Debug: Show all incoming environment variables
+echo "=== Script Environment Debug ==="
+echo "Incoming VERSION env: '${VERSION}'"
+echo "Incoming BUILD_NUMBER env: '${BUILD_NUMBER}'"
+echo "Incoming CODESIGN_IDENTITY env: '${CODESIGN_IDENTITY:+SET}${CODESIGN_IDENTITY:-NOT SET}'"
+echo "================================"
+
 # Configuration
 APP_NAME="CC-Bridge"           # Filename (no spaces for path safety)
 APP_DISPLAY_NAME="CC Bridge"   # Display name shown to users
 BUNDLE_ID="com.ccbridge.app"
 VERSION="${VERSION:-0.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
+
+echo "Using VERSION: $VERSION"
+echo "Using BUILD_NUMBER: $BUILD_NUMBER"
+
+# Sparkle configuration
+SPARKLE_FEED_URL="https://raw.githubusercontent.com/ranaroussi/cc-bridge/main/appcast.xml"
+# Note: SUPublicEDKey must be set as environment variable or replaced after key generation
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
 
 # Directories
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -26,10 +41,13 @@ rm -rf "$APP_BUNDLE"
 # Create bundle structure
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 
 # Copy Swift executable
 if [ -f "$BUILD_DIR/CCBridge" ]; then
     cp "$BUILD_DIR/CCBridge" "$APP_BUNDLE/Contents/MacOS/"
+    # Add rpath for Frameworks directory (needed for Sparkle)
+    install_name_tool -add_rpath "@loader_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/CCBridge" 2>/dev/null || true
     echo "✓ Copied Swift executable"
 else
     echo "ERROR: Swift executable not found at $BUILD_DIR/CCBridge"
@@ -47,7 +65,17 @@ else
     echo "The app will look for ccbridge in PATH"
 fi
 
-# Create Info.plist with version
+# Copy Sparkle.framework
+SPARKLE_FRAMEWORK="$BUILD_DIR/Sparkle.framework"
+if [ -d "$SPARKLE_FRAMEWORK" ]; then
+    cp -R "$SPARKLE_FRAMEWORK" "$APP_BUNDLE/Contents/Frameworks/"
+    echo "✓ Copied Sparkle.framework"
+else
+    echo "WARNING: Sparkle.framework not found at $SPARKLE_FRAMEWORK"
+    echo "Auto-update will not be available"
+fi
+
+# Create Info.plist with version and Sparkle configuration
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -81,6 +109,26 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
+    <key>SUFeedURL</key>
+    <string>$SPARKLE_FEED_URL</string>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+EOF
+
+# Add Sparkle public key if provided
+if [ -n "$SPARKLE_PUBLIC_KEY" ]; then
+    cat >> "$APP_BUNDLE/Contents/Info.plist" << EOF
+    <key>SUPublicEDKey</key>
+    <string>$SPARKLE_PUBLIC_KEY</string>
+EOF
+fi
+
+# Close the plist
+cat >> "$APP_BUNDLE/Contents/Info.plist" << EOF
 </dict>
 </plist>
 EOF
@@ -111,13 +159,57 @@ fi
 if [ -n "$CODESIGN_IDENTITY" ]; then
     echo "Signing with identity: $CODESIGN_IDENTITY"
 
+    # Clean up extended attributes and resource forks that prevent signing
+    xattr -cr "$APP_BUNDLE"
+
     # Sign the embedded binary first
     if [ -f "$APP_BUNDLE/Contents/Resources/ccbridge" ]; then
         codesign --force --options runtime \
             --sign "$CODESIGN_IDENTITY" \
             --timestamp \
             "$APP_BUNDLE/Contents/Resources/ccbridge"
+        echo "✓ Signed ccbridge binary"
     fi
+
+    # Sign Sparkle.framework (required for notarization)
+    if [ -d "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework" ]; then
+        echo "Signing Sparkle.framework..."
+        SPARKLE_FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B"
+        SPARKLE_ENTITLEMENTS="$SCRIPT_DIR/sparkle-entitlements.plist"
+
+        # Sign XPC services with entitlements (deepest nested)
+        if [ -d "$SPARKLE_FW/XPCServices" ]; then
+            for xpc in "$SPARKLE_FW/XPCServices"/*.xpc; do
+                if [ -d "$xpc" ]; then
+                    codesign --force --sign "$CODESIGN_IDENTITY" --options runtime --timestamp \
+                        --entitlements "$SPARKLE_ENTITLEMENTS" "$xpc"
+                fi
+            done
+        fi
+
+        # Sign Autoupdate with entitlements
+        if [ -f "$SPARKLE_FW/Autoupdate" ]; then
+            codesign --force --sign "$CODESIGN_IDENTITY" --options runtime --timestamp \
+                --entitlements "$SPARKLE_ENTITLEMENTS" "$SPARKLE_FW/Autoupdate"
+        fi
+
+        # Sign Updater.app with entitlements
+        if [ -d "$SPARKLE_FW/Updater.app" ]; then
+            codesign --force --sign "$CODESIGN_IDENTITY" --options runtime --timestamp \
+                --entitlements "$SPARKLE_ENTITLEMENTS" "$SPARKLE_FW/Updater.app"
+        fi
+
+        # Sign the framework itself
+        codesign --force --sign "$CODESIGN_IDENTITY" --options runtime --timestamp \
+            "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+        echo "✓ Signed Sparkle.framework"
+    fi
+
+    # Sign the main executable with hardened runtime
+    codesign --force --options runtime \
+        --sign "$CODESIGN_IDENTITY" \
+        --timestamp \
+        "$APP_BUNDLE/Contents/MacOS/CCBridge"
 
     # Sign the app bundle
     codesign --force --options runtime \
@@ -127,9 +219,19 @@ if [ -n "$CODESIGN_IDENTITY" ]; then
         "$APP_BUNDLE"
 
     echo "✓ Code signed"
+
+    # Verify the signature
+    codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" && echo "✓ Signature verified"
 else
-    echo "⚠ No CODESIGN_IDENTITY set, skipping code signing"
+    echo "⚠ No CODESIGN_IDENTITY set, using ad-hoc signature"
     echo "  For distribution, set CODESIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)'"
+
+    # Clean up extended attributes
+    xattr -cr "$APP_BUNDLE"
+
+    # Ad-hoc sign so the app can at least run locally
+    codesign --force --deep --sign - "$APP_BUNDLE"
+    echo "✓ Ad-hoc signed"
 fi
 
 # Verify the bundle

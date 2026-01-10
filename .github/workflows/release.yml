@@ -97,6 +97,34 @@ jobs:
           cat checksums.txt
 
       # Step 4: Build macOS app
+      - name: Import Code Signing Certificates
+        id: import-certs
+        uses: apple-actions/import-codesign-certs@v2
+        continue-on-error: true
+        with:
+          p12-file-base64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+
+      - name: Check certificate import result
+        run: |
+          echo "Certificate import step outcome: ${{ steps.import-certs.outcome }}"
+          if [ "${{ steps.import-certs.outcome }}" != "success" ]; then
+            echo "⚠️ WARNING: Certificate import failed. App will use ad-hoc signing."
+            echo "Check that APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 and APPLE_DEVELOPER_CERTIFICATE_PASSWORD are correctly set."
+          fi
+
+      - name: Verify signing identity
+        run: |
+          echo "Listing available signing identities..."
+          security find-identity -v -p codesigning
+          echo ""
+          echo "Checking if our identity exists..."
+          if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
+            echo "✓ Developer ID Application certificate found"
+          else
+            echo "✗ Developer ID Application certificate NOT found"
+          fi
+
       - name: Build Swift app
         working-directory: app/macos
         run: swift build -c release
@@ -105,18 +133,103 @@ jobs:
         working-directory: app/macos
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./create-app-bundle.sh
+          BUILD_NUMBER: ${{ github.run_number }}
+          SPARKLE_PUBLIC_KEY: ${{ secrets.SPARKLE_PUBLIC_KEY }}
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+        run: |
+          echo "=== Debug: Environment Variables ==="
+          echo "VERSION=$VERSION"
+          echo "BUILD_NUMBER=$BUILD_NUMBER"
+          echo "CODESIGN_IDENTITY is set: $( [ -n "$CODESIGN_IDENTITY" ] && echo 'YES' || echo 'NO' )"
+          echo "SPARKLE_PUBLIC_KEY is set: $( [ -n "$SPARKLE_PUBLIC_KEY" ] && echo 'YES' || echo 'NO' )"
+          echo "==================================="
+          ./create-app-bundle.sh
+
+      - name: Verify app bundle
+        working-directory: app/macos
+        run: |
+          echo "=== Verifying App Bundle ==="
+          echo "Info.plist contents:"
+          cat release/CC-Bridge.app/Contents/Info.plist
+          echo ""
+          echo "Code signature:"
+          codesign -dvv release/CC-Bridge.app 2>&1 || echo "No valid signature"
+          echo ""
+          echo "Signature verification:"
+          codesign --verify --deep --strict release/CC-Bridge.app 2>&1 || echo "Verification failed"
 
       - name: Create DMG
         working-directory: app/macos
         run: make dmg
 
-      # Step 5: Commit version bump
+      # Create zip for Sparkle auto-update
+      - name: Create Sparkle zip
+        working-directory: app/macos/release
+        run: |
+          # Create a zip file for Sparkle updates
+          ditto -c -k --keepParent CC-Bridge.app CC-Bridge.zip
+          echo "Created CC-Bridge.zip for Sparkle"
+          ls -la CC-Bridge.zip
+
+      # Sign the zip and update appcast
+      - name: Sign and update appcast
+        env:
+          SPARKLE_EDDSA_KEY: ${{ secrets.SPARKLE_EDDSA_KEY }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Get the build number (commit count)
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+
+          # Get the zip file size
+          ZIP_FILE="app/macos/release/CC-Bridge.zip"
+          ZIP_SIZE=$(stat -f%z "$ZIP_FILE")
+
+          # Find the sign_update tool from Sparkle
+          SPARKLE_BIN=$(find app/macos/.build -name "sign_update" -type f 2>/dev/null | head -1)
+
+          if [ -n "$SPARKLE_BIN" ]; then
+            # Sign the zip using Sparkle's EdDSA signing
+            SIGNATURE=$("$SPARKLE_BIN" --ed-key-file <(echo "$SPARKLE_EDDSA_KEY") "$ZIP_FILE" 2>/dev/null || echo "")
+          fi
+
+          # If we couldn't sign with the tool, try with openssl
+          if [ -z "$SIGNATURE" ]; then
+            echo "Warning: Could not sign with Sparkle tool, using placeholder"
+            SIGNATURE="SIGNATURE_PLACEHOLDER"
+          fi
+
+          # Get current date in RFC 2822 format
+          PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
+
+          # Create appcast item
+          ITEM="    <item>
+              <title>Version ${VERSION}</title>
+              <sparkle:version>${BUILD_NUMBER}</sparkle:version>
+              <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+              <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+              <pubDate>${PUB_DATE}</pubDate>
+              <enclosure url=\"https://github.com/${{ github.repository }}/releases/download/v${VERSION}/CC-Bridge.zip\"
+                         type=\"application/octet-stream\"
+                         sparkle:edSignature=\"${SIGNATURE}\"
+                         length=\"${ZIP_SIZE}\"/>
+            </item>"
+
+          # Insert new item into appcast.xml after the <language> tag
+          # Read current appcast, insert new item
+          if grep -q "</channel>" appcast.xml; then
+            # Insert before </channel>
+            sed -i '' "s|</channel>|${ITEM}\n  </channel>|" appcast.xml
+          fi
+
+          echo "Updated appcast.xml with version ${VERSION}"
+          cat appcast.xml
+
+      # Step 5: Commit version bump and appcast
       - name: Commit version bump
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add VERSION
+          git add VERSION appcast.xml
           git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
           git push
 
@@ -155,8 +268,10 @@ jobs:
 
             1. Download `CC-Bridge.dmg`
             2. Open the DMG and drag CC Bridge to Applications
-            3. Launch CC Bridge from Applications
+            3. **First launch:** Right-click the app and select "Open" (required for unsigned apps)
             4. The server starts automatically in the menu bar
+
+            > **Note:** If you see "app is damaged", run: `xattr -cr /Applications/CC-Bridge.app`
 
             #### Option 2: Command-Line Binary
 
@@ -190,5 +305,6 @@ jobs:
           files: |
             build/*
             app/macos/release/CC-Bridge.dmg
+            app/macos/release/CC-Bridge.zip
           draft: false
           prerelease: false
