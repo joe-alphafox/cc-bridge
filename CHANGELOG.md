@@ -1,12 +1,8 @@
 # Changelog
 
-## 0.1.2
+## 0.1.1 - 0.1.7
 
-Added Sparkle auto-update support for the macOS app.
-
-## 0.1.1
-
-Testing GitHub Actions release workflow.
+Testing GitHub Actions release workflow and auto-update for the macOS app.
 
 ## 0.1.0
 
