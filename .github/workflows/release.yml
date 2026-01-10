@@ -201,25 +201,30 @@ jobs:
           # Get current date in RFC 2822 format
           PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
 
-          # Create appcast item
-          ITEM="    <item>
-              <title>Version ${VERSION}</title>
-              <sparkle:version>${BUILD_NUMBER}</sparkle:version>
-              <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
-              <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-              <pubDate>${PUB_DATE}</pubDate>
-              <enclosure url=\"https://github.com/${{ github.repository }}/releases/download/v${VERSION}/CC-Bridge.zip\"
-                         type=\"application/octet-stream\"
-                         sparkle:edSignature=\"${SIGNATURE}\"
-                         length=\"${ZIP_SIZE}\"/>
-            </item>"
-
-          # Insert new item into appcast.xml after the <language> tag
-          # Read current appcast, insert new item
-          if grep -q "</channel>" appcast.xml; then
-            # Insert before </channel>
-            sed -i '' "s|</channel>|${ITEM}\n  </channel>|" appcast.xml
-          fi
+          # Create new appcast with item inserted before </channel>
+          # Use awk to handle multiline insertion properly
+          awk -v version="$VERSION" \
+              -v build="$BUILD_NUMBER" \
+              -v pubdate="$PUB_DATE" \
+              -v url="https://github.com/${{ github.repository }}/releases/download/v${VERSION}/CC-Bridge.zip" \
+              -v sig="$SIGNATURE" \
+              -v size="$ZIP_SIZE" \
+          '
+          /<\/channel>/ {
+            print "    <item>"
+            print "      <title>Version " version "</title>"
+            print "      <sparkle:version>" build "</sparkle:version>"
+            print "      <sparkle:shortVersionString>" version "</sparkle:shortVersionString>"
+            print "      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>"
+            print "      <pubDate>" pubdate "</pubDate>"
+            print "      <enclosure url=\"" url "\""
+            print "                 type=\"application/octet-stream\""
+            print "                 sparkle:edSignature=\"" sig "\""
+            print "                 length=\"" size "\"/>"
+            print "    </item>"
+          }
+          { print }
+          ' appcast.xml > appcast.xml.tmp && mv appcast.xml.tmp appcast.xml
 
           echo "Updated appcast.xml with version ${VERSION}"
           cat appcast.xml

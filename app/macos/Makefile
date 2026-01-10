@@ -32,8 +32,8 @@ build-go-binary:
 		cd ../.. && mkdir -p build && GOOS=darwin GOARCH=arm64 go build -o build/ccbridge-darwin-arm64 ./src; \
 	fi
 
-# Create DMG for distribution
-dmg: app
+# Create DMG for distribution (assumes app bundle already exists)
+dmg:
 	@echo "Creating DMG..."
 	@mkdir -p $(RELEASE_DIR)
 	@rm -f $(RELEASE_DIR)/$(APP_NAME).dmg
