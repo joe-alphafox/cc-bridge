@@ -33,10 +33,13 @@ type server struct {
 
 func newServer(cfg Config) *server {
 	if cfg.MaxConcurrency <= 0 {
-		cfg.MaxConcurrency = 4
+		cfg.MaxConcurrency = 8
 	}
 	if cfg.ModelsTTL <= 0 {
 		cfg.ModelsTTL = 10 * time.Minute
+	}
+	if cfg.SessionDir == "" {
+		cfg.SessionDir = os.TempDir()
 	}
 	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency)}
 }
@@ -120,6 +123,60 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "messages: at least one user or assistant message is required")
 		return
 	}
+	system := strings.TrimSpace(strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n"))
+	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
+	spec := runSpec{Model: primary, Effort: resolveEffort(req), MaxTokens: req.MaxTokens}
+	opts := relayOptions{includeThinking: wantsThinking(req)}
+
+	if webSearchTool(req.Tools) != nil {
+		s.handleWebSearch(w, r, req, messages, system, spec, fallback)
+		return
+	}
+
+	toolsMode := HasToolsInRequest(req)
+	forcedTool := toolsMode && ShouldUseToolSchema(req.ToolChoice)
+	native := canUseSession(messages) && !forcedTool && !(toolsMode && s.cfg.ToolMode == "emulate")
+	if !native {
+		s.handleLegacy(w, r, req, messages, system, spec, fallback, opts)
+		return
+	}
+
+	// Native mode: the conversation becomes a session file; client tools are
+	// real tools served by the bridge's in-process MCP server.
+	var tools []mcpTool
+	if toolsMode {
+		tools = clientMCPTools(req.Tools)
+	}
+	msgs, err := sessionMessages(messages, tools != nil)
+	if err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	path, err := writeSessionFile(s.cfg.SessionDir, s.cfg.WorkDir, primary, msgs)
+	if err != nil {
+		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
+		return
+	}
+	defer os.Remove(path)
+
+	spec.Resume = path
+	spec.ClientTools = tools
+	spec.System = withRelayNotice(system)
+	spec.Schema = req.JSONSchema()
+	opts.schemaMode = spec.Schema != nil
+	if tools != nil {
+		opts.clientTools = map[string]string{}
+		for _, t := range tools {
+			opts.clientTools[t.Name] = clientToolName(t.Name)
+		}
+	}
+	s.respond(w, r, req, spec, fallback, opts, false)
+}
+
+// handleLegacy answers requests the CLI cannot take as a session (assistant
+// prefill) and forced tool_choice: the conversation is sent as a single user
+// turn (a transcript) and tool use is emulated through the system prompt.
+func (s *server) handleLegacy(w http.ResponseWriter, r *http.Request, req AnthropicRequest, messages []Message, system string, spec runSpec, fallback string, opts relayOptions) {
 	content, err := buildUserContent(messages)
 	if err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -131,11 +188,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Tool use is emulated: tool definitions go into the system prompt and the
-	// model answers with JSON that is converted into tool_use blocks.
 	toolsMode := HasToolsInRequest(req)
-	system := strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n")
-	system = strings.TrimSpace(system)
 	schema := req.JSONSchema()
 	if toolsMode {
 		system = GenerateToolSystemPrompt(req.Tools, system, req.ToolChoice)
@@ -143,46 +196,36 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			schema = GenerateToolUseSchema(req.Tools, req.ToolChoice)
 			system += "\n\n---\n\nDeliver the tool call JSON object by calling the StructuredOutput tool."
 		}
-	}
-
-	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
-	spec := runSpec{
-		Model:     primary,
-		Effort:    resolveEffort(req),
-		System:    system,
-		Schema:    schema,
-		MaxTokens: req.MaxTokens,
-		Stdin:     stdin,
-	}
-	opts := relayOptions{includeThinking: wantsThinking(req), schemaMode: schema != nil}
-	if toolsMode {
-		opts.clientTools = map[string]bool{}
+		opts.clientTools = map[string]string{}
 		for _, t := range req.Tools {
-			opts.clientTools[t.Name] = true
+			opts.clientTools[t.Name] = t.Name
 		}
 	}
+	spec.System = withRelayNotice(system)
+	spec.Schema = schema
+	spec.Stdin = stdin
+	opts.schemaMode = schema != nil
+	s.respond(w, r, req, spec, fallback, opts, toolsMode)
+}
 
+// respond runs the CLI and writes the response. emulatedTools converts tool
+// call JSON in the reply into tool_use blocks.
+func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool) {
 	ctx := r.Context()
 	if err := s.acquire(ctx); err != nil {
 		return // client went away while queued
 	}
 	defer s.release()
 
-	// Plain streaming: relay events live.
-	if req.Stream && !toolsMode && schema == nil {
-		sink := newSSESink(w)
-		if err := s.run(ctx, spec, fallback, opts, sink); err != nil {
-			s.logRunError(ctx, err)
-			sink.fail(err)
-		}
-		return
-	}
-
-	// Streaming with emulated tools: text streams live, tool calls are
-	// converted as soon as their text block ends.
-	if req.Stream && toolsMode && schema == nil {
+	// Streaming: relay events live. Emulated tool calls are converted as
+	// soon as their text block ends.
+	if req.Stream && !opts.schemaMode {
 		sse := newSSESink(w)
-		if err := s.run(ctx, spec, fallback, opts, newToolStreamer(sse)); err != nil {
+		var sink eventSink = sse
+		if emulatedTools {
+			sink = newToolStreamer(sse)
+		}
+		if err := s.run(ctx, spec, fallback, opts, sink); err != nil {
 			s.logRunError(ctx, err)
 			sse.fail(err)
 		}
@@ -198,7 +241,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := col.response()
-	if toolsMode {
+	if emulatedTools {
 		resp = applyToolEmulation(resp)
 	}
 	if req.Stream {
@@ -207,10 +250,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(resp); err != nil {
-		log.Printf("Error encoding response: %v", err)
-	}
+	writeJSON(w, resp)
 }
 
 func (s *server) logRunError(ctx context.Context, err error) {

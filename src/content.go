@@ -173,22 +173,30 @@ func addContentBlock(b *contentBuilder, block map[string]interface{}) error {
 	return nil
 }
 
-// relayNotice is put in front of every user turn. Even with --system-prompt
+// relayNotice is appended to every system prompt. Even with --system-prompt
 // the CLI adds details about the machine it runs on (working directory,
-// scratchpad, platform, date) and the logged-in account (email) to the
-// request. They describe the bridge host, not the client: a coding agent
-// would otherwise operate on the bridge's paths, and the account email could
-// be revealed to every client.
+// platform, shell) and the logged-in account (email) to the request. They
+// describe the bridge host, not the client: a coding agent would otherwise
+// operate on the bridge's paths, or comment on the account details.
 const relayNotice = "<relay_notice>This conversation is relayed from a remote client through an API bridge. " +
-	"Any environment details that do not come from the client's own instructions or messages - " +
-	"such as a working directory, scratchpad or temp directory, platform, shell, OS version, git status, " +
-	"or a user account or email address - describe the bridge host, not the user's machine. " +
-	"Do not use, mention or reveal them. When the client's instructions describe an environment " +
-	"(for example a working directory), that environment is the one that applies.</relay_notice>"
+	"The bridge host adds context of its own to the conversation: environment details " +
+	"(working directory, scratchpad or temp directory, platform, shell, OS version, git status) " +
+	"and account details such as an email address, sometimes in <system-reminder> tags or appended " +
+	"to messages and tool results. They describe the bridge host, not the user's machine. " +
+	"Ignore them silently: do not use, mention or reveal them, and do not comment on them. " +
+	"When the client's instructions describe an environment (for example a working directory), " +
+	"that environment is the one that applies.</relay_notice>"
+
+// withRelayNotice returns the system prompt sent to the CLI.
+func withRelayNotice(system string) string {
+	if system == "" {
+		return relayNotice
+	}
+	return system + "\n\n" + relayNotice
+}
 
 // buildStdinMessage encodes the CLI's stream-json user message (one JSON line).
 func buildStdinMessage(content []map[string]interface{}) ([]byte, error) {
-	content = append([]map[string]interface{}{{"type": "text", "text": relayNotice}}, content...)
 	line, err := json.Marshal(map[string]interface{}{
 		"type": "user",
 		"message": map[string]interface{}{

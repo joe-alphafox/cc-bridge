@@ -26,6 +26,8 @@ type Config struct {
 	APIKey         string
 	ModelMode      string        // "passthrough" (default) or "alias"
 	ModelsTTL      time.Duration // how long the /v1/models list is cached
+	SessionDir     string        // where per-request session files are written
+	ToolMode       string        // "native" (default) or "emulate"
 }
 
 // runSpec describes one CLI invocation.
@@ -35,10 +37,22 @@ type runSpec struct {
 	System    string
 	Schema    map[string]interface{} // --json-schema, nil for none
 	MaxTokens int
-	Stdin     []byte
+	Stdin     []byte // initial stdin (legacy single-turn mode)
+
+	// Resume is a session file holding the conversation (native mode). The
+	// CLI resumes it and answers its last user message.
+	Resume string
+	// ClientTools are the client's tools, offered to the model through an
+	// in-process (SDK) MCP server that never executes anything.
+	ClientTools []mcpTool
+	// BuiltinTools are CLI tools the run may use (e.g. WebSearch).
+	BuiltinTools []string
 }
 
-// buildCLIArgs returns the arguments for one isolated, tool-less CLI run.
+// clientMCPConfig declares the SDK MCP server that serves ClientTools.
+const clientMCPConfig = `{"mcpServers":{"client":{"type":"sdk","name":"client"}}}`
+
+// buildCLIArgs returns the arguments for one isolated CLI run.
 func buildCLIArgs(spec runSpec) []string {
 	args := []string{
 		"-p",
@@ -47,7 +61,39 @@ func buildCLIArgs(spec runSpec) []string {
 		// Replace (not append to) Claude Code's own system prompt.
 		"--system-prompt", spec.System,
 	}
-	args = append(args, baseCLIArgs()...)
+	if spec.Resume != "" {
+		args = append(args, "--resume", spec.Resume)
+	}
+	args = append(args,
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		// Built-in tools stay off unless a run needs one (web search, which
+		// only talks to the API). Client tools are never executed locally.
+		"--tools", strings.Join(spec.BuiltinTools, ","),
+		"--setting-sources", "",
+		"--strict-mcp-config",
+		"--disable-slash-commands",
+	)
+	if spec.ClientTools != nil {
+		// Safe mode would also disable the client tool server.
+		args = append(args, "--mcp-config", clientMCPConfig)
+	} else if len(spec.BuiltinTools) == 0 {
+		args = append(args, "--safe-mode")
+	}
+	args = append(args, "--no-session-persistence")
+	if spec.ClientTools != nil {
+		// The CLI asks the bridge before running a tool (a can_use_tool
+		// control request). The bridge never answers: it returns the call to
+		// the client and stops the CLI. With dontAsk the CLI would reject the
+		// call at once and start another, billed, API request.
+		args = append(args, "--permission-mode", "default", "--permission-prompt-tool", "stdio")
+	} else {
+		args = append(args, "--permission-mode", "dontAsk")
+	}
+	if len(spec.BuiltinTools) > 0 {
+		args = append(args, "--allowedTools", strings.Join(spec.BuiltinTools, ","))
+	}
 	if spec.Effort != "" {
 		args = append(args, "--effort", spec.Effort)
 	}
@@ -59,21 +105,46 @@ func buildCLIArgs(spec runSpec) []string {
 	return args
 }
 
-// baseCLIArgs are the stream-json I/O and isolation flags used for every run.
+// cliEnv is the extra environment for a run.
+func cliEnv(spec runSpec) []string {
+	// CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is deliberately not set: it
+	// also turns off the cache breakpoint the CLI puts at the end of a resumed
+	// conversation, which is what lets each request reuse the previous one.
+	env := []string{
+		// Offer all client tools directly instead of through tool search.
+		"ENABLE_TOOL_SEARCH=false",
+	}
+	if spec.MaxTokens > 0 {
+		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
+	}
+	if spec.Resume != "" {
+		// Answer the session's last user message without a new prompt.
+		env = append(env, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1")
+	}
+	if spec.ClientTools != nil {
+		env = append(env,
+			// Client tools keep their own names (no mcp__client__ prefix).
+			"CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1",
+			// Do not shorten client tool descriptions.
+			"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=10000000",
+		)
+	}
+	return env
+}
+
+// baseCLIArgs are the I/O and isolation flags for runs that make no model
+// call (the models list).
 func baseCLIArgs() []string {
 	return []string{
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose", // required by stream-json output
-		// No built-in tools: client tools are emulated, never executed locally.
 		"--tools", "",
-		// Isolation from the host's Claude Code customizations.
 		"--setting-sources", "",
 		"--strict-mcp-config",
 		"--disable-slash-commands",
 		"--safe-mode",
 		"--no-session-persistence",
-		// Anything that would ask for permission is denied.
 		"--permission-mode", "dontAsk",
 	}
 }
@@ -209,6 +280,10 @@ type cliLine struct {
 	IsAPIErrorMessage bool            `json:"is_api_error_message"`
 	StopReason        string          `json:"stop_reason"`
 	Response          json.RawMessage `json:"response"` // control_response payload
+	RequestID         string          `json:"request_id"`
+	Request           json.RawMessage `json:"request"` // control_request payload
+	ToolUseResult     json.RawMessage `json:"tool_use_result"`
+	Usage             *Usage          `json:"usage"`
 }
 
 // resultError converts an is_error result line into an apiError.
@@ -228,6 +303,8 @@ func (l cliLine) resultError() *apiError {
 type cliProcess struct {
 	cmd     *exec.Cmd
 	out     *bufio.Reader
+	stdin   io.WriteCloser // open while the CLI may send control requests
+	tools   []mcpTool      // served to the CLI's SDK MCP requests
 	stderr  *tailBuffer
 	cancel  context.CancelFunc
 	ctx     context.Context
@@ -238,15 +315,18 @@ type cliProcess struct {
 // startCLI launches the CLI for spec. The process is tied to ctx: when the
 // client goes away, the CLI is terminated.
 func startCLI(ctx context.Context, cfg Config, spec runSpec) (*cliProcess, error) {
-	var env []string
-	if spec.MaxTokens > 0 {
-		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
+	p, err := startProcess(ctx, cfg, buildCLIArgs(spec), cliEnv(spec), spec.Stdin, spec.ClientTools != nil)
+	if err != nil {
+		return nil, err
 	}
-	return startProcess(ctx, cfg, buildCLIArgs(spec), env, spec.Stdin)
+	p.tools = spec.ClientTools
+	return p, nil
 }
 
-// startProcess launches the CLI with args, extra environment and stdin.
-func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdin []byte) (*cliProcess, error) {
+// startProcess launches the CLI with args, extra environment and initial
+// stdin. With keepStdin, stdin stays open so control requests from the CLI
+// (SDK MCP messages) can be answered; otherwise it is closed after writing.
+func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdin []byte, keepStdin bool) (*cliProcess, error) {
 	var cancel context.CancelFunc
 	if cfg.CLITimeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, cfg.CLITimeout)
@@ -256,7 +336,6 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 
 	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
 	cmd.Dir = cfg.WorkDir
-	cmd.Stdin = bytes.NewReader(stdin)
 	cmd.Env = append(os.Environ(), extraEnv...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
@@ -264,6 +343,11 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	stderr := &tailBuffer{max: 8 * 1024}
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, err
@@ -278,9 +362,20 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	p := &cliProcess{
 		cmd:    cmd,
 		out:    bufio.NewReaderSize(stdout, 256*1024),
+		stdin:  stdinPipe,
 		stderr: stderr,
 		cancel: cancel,
 		ctx:    ctx,
+	}
+	if len(stdin) > 0 {
+		if _, err := stdinPipe.Write(stdin); err != nil {
+			p.stop()
+			return nil, newAPIError(500, "api_error", "writing to Claude CLI: "+err.Error())
+		}
+	}
+	if !keepStdin {
+		stdinPipe.Close()
+		p.stdin = nil
 	}
 	return p, nil
 }
@@ -298,6 +393,10 @@ func (p *cliProcess) next() (cliLine, error) {
 			} else {
 				if debugMode && line.Type != "stream_event" {
 					debugLog("CLI line: %s", truncate(string(raw), 300))
+				}
+				if line.Type == "control_request" {
+					p.answerControl(line)
+					continue
 				}
 				return line, nil
 			}
@@ -320,9 +419,16 @@ func (p *cliProcess) wait() error {
 	return p.waitErr
 }
 
-// stop terminates the CLI if it is still running and reaps it.
+// stop terminates the CLI if it is still running and reaps it. The CLI is
+// killed outright: a graceful exit could still send background requests.
 func (p *cliProcess) stop() {
+	if p.cmd.Process != nil {
+		p.cmd.Process.Kill()
+	}
 	p.cancel()
+	if p.stdin != nil {
+		p.stdin.Close()
+	}
 	p.wait()
 }
 

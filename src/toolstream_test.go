@@ -82,7 +82,7 @@ func streamThrough(t *testing.T, deltas []string) (*collector, []string) {
 	t.Helper()
 	rec := &recordingSink{col: newCollector()}
 	ts := newToolStreamer(rec)
-	r := newRelay(ts, relayOptions{clientTools: map[string]bool{"Bash": true}})
+	r := newRelay(ts, relayOptions{clientTools: map[string]string{"Bash": "Bash"}})
 	events := []string{`{"type":"message_start","message":{"id":"msg_t","model":"m","usage":{"input_tokens":3}}}`,
 		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`}
 	for _, d := range deltas {
@@ -166,7 +166,7 @@ func TestToolStreamer_WhitespaceThenCallOpensNoTextBlock(t *testing.T) {
 }
 
 func TestMessages_ClaudeCodeStyleRequest(t *testing.T) {
-	f := newFakeCLI(t, "text.jsonl")
+	f := newFakeCLI(t, "text.jsonl", emulateTools)
 	// A Claude Code-like reply: explanation, then a tool call.
 	fixture := filepath.Join(t.TempDir(), "cc.jsonl")
 	lines := []string{`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_cc","model":"claude-sonnet-5-5","usage":{"input_tokens":5}}}}`,

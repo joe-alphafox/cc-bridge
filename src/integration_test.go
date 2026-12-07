@@ -330,3 +330,39 @@ func TestIntegration_Models(t *testing.T) {
 		t.Error("haiku alias not listed")
 	}
 }
+
+func TestIntegration_WebSearch(t *testing.T) {
+	srv := newRealServer(t)
+	msg := decodeMessage(t, postJSON(t, srv, map[string]interface{}{
+		"model": testModel(), "max_tokens": 2000,
+		"messages": userMsg("Perform a web search for the query: Go 1.25 release notes"),
+		"tools":    []interface{}{map[string]interface{}{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}},
+	}))
+	var sawResult bool
+	for _, b := range msg.Content {
+		if b.Type == "web_search_tool_result" {
+			sawResult = true
+		}
+	}
+	if !sawResult || msg.Content[len(msg.Content)-1].Type != "text" || msg.StopReason != "end_turn" {
+		t.Errorf("response = %+v", msg)
+	}
+}
+
+func TestIntegration_ParallelNativeTools(t *testing.T) {
+	srv := newRealServer(t)
+	msg := decodeMessage(t, postJSON(t, srv, map[string]interface{}{
+		"model": testModel(), "max_tokens": 1000,
+		"messages": userMsg("Get the weather in Tokyo and in Paris. Call the tool for both cities at once."),
+		"tools":    []interface{}{weatherTool},
+	}))
+	calls := 0
+	for _, b := range msg.Content {
+		if b.Type == "tool_use" && b.Name == "get_weather" {
+			calls++
+		}
+	}
+	if msg.StopReason != "tool_use" || calls < 2 {
+		t.Errorf("want two parallel calls, got %+v", msg)
+	}
+}

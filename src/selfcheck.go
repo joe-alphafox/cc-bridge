@@ -1,0 +1,49 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// requiredCLIFlags are the CLI flags the bridge depends on. A CLI update that
+// drops or renames one would break every request, so it is checked at start.
+var requiredCLIFlags = []string{
+	"--print", "--input-format", "--output-format", "--include-partial-messages", "--system-prompt",
+	"--tools", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--safe-mode",
+	"--no-session-persistence", "--permission-mode", "--permission-prompt-tool", "--resume",
+	"--mcp-config", "--allowedTools", "--effort", "--json-schema", "--model",
+}
+
+// selfCheck verifies that the Claude CLI is installed, supports the flags
+// the bridge uses and is logged in (it lists the account's models, which
+// makes no model call). It returns a one-line summary.
+func (s *server) selfCheck(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	version, err := exec.CommandContext(ctx, s.cfg.CLIPath, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("cannot run %s --version: %v", s.cfg.CLIPath, err)
+	}
+	help, err := exec.CommandContext(ctx, s.cfg.CLIPath, "--help").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("cannot run %s --help: %v", s.cfg.CLIPath, err)
+	}
+	var missing []string
+	for _, f := range requiredCLIFlags {
+		if !strings.Contains(string(help), f) {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) > 0 {
+		return "", fmt.Errorf("Claude CLI %s lacks flags the bridge needs: %s", strings.TrimSpace(string(version)), strings.Join(missing, " "))
+	}
+	models, err := s.models(ctx)
+	if err != nil {
+		return "", fmt.Errorf("Claude CLI %s cannot list models (logged in?): %v", strings.TrimSpace(string(version)), err)
+	}
+	return fmt.Sprintf("Claude CLI %s, %d models available", strings.TrimSpace(string(version)), len(models)), nil
+}

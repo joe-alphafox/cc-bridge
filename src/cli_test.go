@@ -206,8 +206,12 @@ func TestRelay_NonASCIIAndIndexRenumbering(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ended != (i == len(events)-1) {
+		// A final stop reason ends the message at message_delta.
+		if ended != (i == len(events)-2) {
 			t.Fatalf("event %d: ended = %v", i, ended)
+		}
+		if ended {
+			break
 		}
 	}
 	if err := r.finish(""); err != nil {

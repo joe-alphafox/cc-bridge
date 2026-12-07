@@ -56,10 +56,14 @@ type Message struct {
 
 // Tool represents a tool definition.
 type Tool struct {
-	Type        string                 `json:"type,omitempty"` // Anthropic-defined tools, e.g. "bash_20250124"
-	Name        string                 `json:"name"`
-	Description string                 `json:"description,omitempty"`
-	InputSchema map[string]interface{} `json:"input_schema,omitempty"`
+	Type         string                 `json:"type,omitempty"` // Anthropic-defined tools, e.g. "bash_20250124"
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  map[string]interface{} `json:"input_schema,omitempty"`
+	DeferLoading bool                   `json:"defer_loading,omitempty"`
+	// Web search server tool options.
+	AllowedDomains []string `json:"allowed_domains,omitempty"`
+	BlockedDomains []string `json:"blocked_domains,omitempty"`
 }
 
 // SystemText returns the system prompt as plain text. The API accepts either
@@ -112,6 +116,8 @@ type ContentBlock struct {
 	Thinking  string
 	Signature string
 	Data      string
+	ToolUseID string      // web_search_tool_result
+	Content   interface{} // web_search_tool_result
 }
 
 // MarshalJSON implements json.Marshaler.
@@ -125,7 +131,7 @@ func (b ContentBlock) MarshalJSON() ([]byte, error) {
 		m["signature"] = b.Signature
 	case "redacted_thinking":
 		m["data"] = b.Data
-	case "tool_use":
+	case "tool_use", "server_tool_use":
 		m["id"] = b.ID
 		m["name"] = b.Name
 		input := b.Input
@@ -133,6 +139,9 @@ func (b ContentBlock) MarshalJSON() ([]byte, error) {
 			input = map[string]interface{}{}
 		}
 		m["input"] = input
+	case "web_search_tool_result":
+		m["tool_use_id"] = b.ToolUseID
+		m["content"] = b.Content
 	}
 	return json.Marshal(m)
 }
@@ -148,11 +157,13 @@ func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 		Thinking  string      `json:"thinking"`
 		Signature string      `json:"signature"`
 		Data      string      `json:"data"`
+		ToolUseID string      `json:"tool_use_id"`
+		Content   interface{} `json:"content"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*b = ContentBlock{raw.Type, raw.Text, raw.ID, raw.Name, raw.Input, raw.Thinking, raw.Signature, raw.Data}
+	*b = ContentBlock{raw.Type, raw.Text, raw.ID, raw.Name, raw.Input, raw.Thinking, raw.Signature, raw.Data, raw.ToolUseID, raw.Content}
 	return nil
 }
 

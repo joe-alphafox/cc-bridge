@@ -1,4 +1,4 @@
-.PHONY: build clean test run
+.PHONY: build clean test run install install-service
 
 # Binary name
 BINARY=ccbridge
@@ -40,6 +40,23 @@ clean:
 # Install locally
 install: build
 	cp $(BUILD_DIR)/$(BINARY) /usr/local/bin/
+
+# Install as a systemd user service (Linux): binary in ~/.local/bin, settings
+# in ~/.config/cc-bridge/env (created with a random API key if missing).
+install-service: build
+	install -Dm755 $(BUILD_DIR)/$(BINARY) $(HOME)/.local/bin/$(BINARY)
+	install -Dm644 deploy/cc-bridge.service $(HOME)/.config/systemd/user/cc-bridge.service
+	@if [ ! -f $(HOME)/.config/cc-bridge/env ]; then \
+		install -d -m700 $(HOME)/.config/cc-bridge; \
+		umask 077; printf 'CC_BRIDGE_HOST=127.0.0.1\nCC_BRIDGE_PORT=8321\nCC_BRIDGE_API_KEY=%s\n' \
+			"$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > $(HOME)/.config/cc-bridge/env; \
+		echo "Created $(HOME)/.config/cc-bridge/env (edit CC_BRIDGE_HOST to listen on your network)"; \
+	fi
+	systemctl --user daemon-reload
+	systemctl --user enable cc-bridge
+	systemctl --user restart cc-bridge
+	@echo "Started. Logs: journalctl --user -u cc-bridge -f"
+	@echo "Start at boot without logging in: loginctl enable-linger $$USER"
 
 # Show version
 version:

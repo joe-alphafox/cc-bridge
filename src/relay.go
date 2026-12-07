@@ -20,9 +20,10 @@ const structuredOutputTool = "StructuredOutput"
 type relayOptions struct {
 	includeThinking bool // forward thinking / redacted_thinking blocks
 	schemaMode      bool // convert the StructuredOutput tool call into a text block
-	// clientTools are the client's (emulated) tool names. If the model calls
-	// one of them natively, the call is passed to the client as tool_use.
-	clientTools map[string]bool
+	// clientTools maps the tool names the model sees to the client's tool
+	// names. When the model calls one of them natively, the call is passed
+	// to the client as tool_use.
+	clientTools map[string]string
 }
 
 type relay struct {
@@ -61,6 +62,10 @@ func (r *relay) reset(sink eventSink) {
 	r.index, r.kind, r.next = map[int]int{}, map[int]string{}, 0
 	r.stopReason, r.stopSequence, r.sawStructure, r.sawClientTool = "", nil, false, false
 }
+
+// finalStop are stop reasons after which the model is done; tool_use and
+// pause_turn are not (the CLI or the client continues).
+var finalStop = map[string]bool{"end_turn": true, "max_tokens": true, "stop_sequence": true, "refusal": true, "model_context_window_exceeded": true}
 
 type upstreamEvent struct {
 	Type    string `json:"type"`
@@ -160,6 +165,12 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 		if ev.Usage != nil {
 			mergeUsage(&r.cur, *ev.Usage)
 		}
+		// A final stop reason ends the message here: once the CLI sees
+		// message_stop it may start follow-up requests (e.g. a post-turn
+		// summary), so the caller stops it without waiting for that event.
+		if !r.opts.schemaMode && finalStop[r.stopReason] {
+			return true, nil
+		}
 
 	case "message_stop":
 		r.total.add(r.cur)
@@ -202,9 +213,14 @@ func (r *relay) translateBlockStart(b map[string]interface{}) (map[string]interf
 			r.sawStructure = true
 			return map[string]interface{}{"type": "text", "text": ""}, "structured"
 		}
-		if r.opts.clientTools[name] {
+		if clientName, ok := r.opts.clientTools[name]; ok {
 			r.sawClientTool = true
-			return map[string]interface{}{"type": "tool_use", "id": generateToolID(), "name": name, "input": map[string]interface{}{}}, "tool"
+			name = clientName
+			id, _ := b["id"].(string)
+			if id == "" {
+				id = generateToolID()
+			}
+			return map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": map[string]interface{}{}}, "tool"
 		}
 	}
 	return nil, "" // internal tools, server tools, etc.
@@ -481,8 +497,10 @@ func emitFullMessage(sink eventSink, resp *AnthropicResponse) error {
 			}
 		case "redacted_thinking":
 			startBlock = map[string]interface{}{"type": "redacted_thinking", "data": b.Data}
-		case "tool_use":
-			startBlock = map[string]interface{}{"type": "tool_use", "id": b.ID, "name": b.Name, "input": map[string]interface{}{}}
+		case "web_search_tool_result":
+			startBlock = map[string]interface{}{"type": b.Type, "tool_use_id": b.ToolUseID, "content": b.Content}
+		case "tool_use", "server_tool_use":
+			startBlock = map[string]interface{}{"type": b.Type, "id": b.ID, "name": b.Name, "input": map[string]interface{}{}}
 			input := b.Input
 			if input == nil {
 				input = map[string]interface{}{}
