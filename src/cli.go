@@ -1,135 +1,375 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
-var (
-	// CLIPath is the path to the claude CLI executable
-	CLIPath = getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
-
-	// CLITimeout is the maximum time to wait for CLI execution (0 = no timeout)
-	CLITimeout = getEnvDuration("CLAUDE_CLI_TIMEOUT", 0)
-)
-
-// getEnvOrDefault returns the environment variable value or a default
-func getEnvOrDefault(key, defaultVal string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return defaultVal
+// Config holds server-wide settings.
+type Config struct {
+	CLIPath        string
+	CLITimeout     time.Duration // 0 = no timeout
+	WorkDir        string        // empty directory the CLI runs in
+	MaxConcurrency int
+	APIKey         string
+	ModelMode      string // "passthrough" (default) or "alias"
 }
 
-// getEnvDuration returns the environment variable as duration or default
-func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
-	if val := os.Getenv(key); val != "" {
-		if d, err := time.ParseDuration(val); err == nil {
-			return d
+// runSpec describes one CLI invocation.
+type runSpec struct {
+	Model     string
+	Effort    string
+	System    string
+	Schema    map[string]interface{} // --json-schema, nil for none
+	MaxTokens int
+	Stdin     []byte
+}
+
+// buildCLIArgs returns the arguments for one isolated, tool-less CLI run.
+func buildCLIArgs(spec runSpec) []string {
+	args := []string{
+		"-p",
+		"--model", spec.Model,
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose", // required by stream-json output
+		"--include-partial-messages",
+		// Replace (not append to) Claude Code's own system prompt.
+		"--system-prompt", spec.System,
+		// No built-in tools: client tools are emulated, never executed locally.
+		"--tools", "",
+		// Isolation from the host's Claude Code customizations.
+		"--setting-sources", "",
+		"--strict-mcp-config",
+		"--disable-slash-commands",
+		"--safe-mode",
+		"--no-session-persistence",
+		// Anything that would ask for permission is denied.
+		"--permission-mode", "dontAsk",
+	}
+	if spec.Effort != "" {
+		args = append(args, "--effort", spec.Effort)
+	}
+	if spec.Schema != nil {
+		if schemaJSON, err := json.Marshal(spec.Schema); err == nil {
+			args = append(args, "--json-schema", string(schemaJSON))
 		}
 	}
-	return defaultVal
+	return args
 }
 
-// getCLIContext returns a context with optional timeout (0 = no timeout)
-func getCLIContext() (context.Context, context.CancelFunc) {
-	if CLITimeout > 0 {
-		return context.WithTimeout(context.Background(), CLITimeout)
-	}
-	return context.WithCancel(context.Background())
-}
+// Model aliases understood by the CLI.
+var cliModelAliases = map[string]bool{"fable": true, "opus": true, "sonnet": true, "haiku": true}
 
-// executeCLI runs the claude CLI and returns the response
-func executeCLI(req AnthropicRequest, prompt string, imageDirs []string) (*CLIResponse, error) {
-	// Build command arguments
-	args := buildCLIArgs(req, false, imageDirs)
-
-	// Create context (with optional timeout)
-	ctx, cancel := getCLIContext()
-	defer cancel()
-
-	// Create command
-	cmd := exec.CommandContext(ctx, CLIPath, args...)
-	cmd.Stdin = strings.NewReader(prompt)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	debugLog("Executing CLI: %s %v", CLIPath, args)
-	debugLog("Prompt: %s", truncate(prompt, 200))
-
-	// Execute
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("CLI timeout after %v", CLITimeout)
+// familyAlias returns the CLI alias for the model family named in model, or "".
+func familyAlias(model string) string {
+	m := strings.ToLower(model)
+	for _, fam := range []string{"fable", "opus", "haiku", "sonnet"} {
+		if strings.Contains(m, fam) {
+			return fam
 		}
-		// Include stderr in error message
-		errMsg := stderr.String()
-		if errMsg == "" {
-			errMsg = err.Error()
+	}
+	return ""
+}
+
+// resolveModel picks the --model value and an optional fallback to retry
+// with when the CLI reports the model as unknown (e.g. a retired model ID).
+func resolveModel(model, mode string) (primary, fallback string) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if cliModelAliases[m] {
+		return m, ""
+	}
+	alias := familyAlias(m)
+	if mode == "alias" {
+		if alias == "" {
+			alias = "sonnet"
 		}
-		return nil, fmt.Errorf("CLI execution failed: %s", errMsg)
+		return alias, ""
 	}
-
-	debugLog("CLI stdout: %s", truncate(stdout.String(), 500))
-
-	// Parse JSON output
-	var cliResp CLIResponse
-	if err := json.Unmarshal(stdout.Bytes(), &cliResp); err != nil {
-		return nil, fmt.Errorf("failed to parse CLI output: %w (output: %s)", err, truncate(stdout.String(), 200))
+	if strings.HasPrefix(m, "claude-") {
+		// Pass the exact model ID through; fall back to the family alias.
+		return model, alias
 	}
-
-	// Check for CLI-level errors
-	if cliResp.IsError {
-		return nil, fmt.Errorf("CLI returned error: %s", cliResp.Result)
+	// Non-Claude names (e.g. a client hard-coding another vendor's model):
+	// keep the historical behaviour of mapping to a family, default sonnet.
+	if alias == "" {
+		alias = "sonnet"
 	}
-
-	return &cliResp, nil
+	return alias, ""
 }
 
-// formatAnthropicResponse converts CLI response to Anthropic API format
-func formatAnthropicResponse(cliResp *CLIResponse, req AnthropicRequest) *AnthropicResponse {
-	return &AnthropicResponse{
-		ID:         generateMessageID(),
-		Type:       "message",
-		Role:       "assistant",
-		Content:    []ContentBlock{{Type: "text", Text: cliResp.Result}},
-		Model:      req.Model,
-		StopReason: "end_turn",
-		Usage: Usage{
-			InputTokens:  cliResp.Usage.InputTokens,
-			OutputTokens: cliResp.Usage.OutputTokens,
-		},
+var validEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+
+// resolveEffort maps output_config.effort or a thinking budget to --effort.
+func resolveEffort(req AnthropicRequest) string {
+	if req.OutputConfig != nil && validEfforts[req.OutputConfig.Effort] {
+		return req.OutputConfig.Effort
+	}
+	if req.Thinking != nil && req.Thinking.Type == "enabled" && req.Thinking.BudgetTokens > 0 {
+		switch b := req.Thinking.BudgetTokens; {
+		case b < 4096:
+			return "low"
+		case b < 16384:
+			return "medium"
+		case b < 32768:
+			return "high"
+		case b < 65536:
+			return "xhigh"
+		default:
+			return "max"
+		}
+	}
+	return ""
+}
+
+// wantsThinking reports whether thinking blocks should be returned to the client.
+func wantsThinking(req AnthropicRequest) bool {
+	return req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive")
+}
+
+// apiError is an error with an Anthropic error type and HTTP status.
+type apiError struct {
+	Status  int
+	Type    string
+	Message string
+}
+
+func (e *apiError) Error() string { return e.Message }
+
+var statusErrorTypes = map[int]string{
+	400: "invalid_request_error",
+	401: "authentication_error",
+	403: "permission_error",
+	404: "not_found_error",
+	413: "request_too_large",
+	429: "rate_limit_error",
+	500: "api_error",
+	529: "overloaded_error",
+}
+
+func newAPIError(status int, typ, msg string) *apiError {
+	if status == 0 {
+		status = 500
+	}
+	if typ == "" {
+		typ = statusErrorTypes[status]
+		if typ == "" {
+			typ = "api_error"
+		}
+	}
+	return &apiError{Status: status, Type: typ, Message: msg}
+}
+
+func asAPIError(err error) *apiError {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	return newAPIError(500, "api_error", err.Error())
+}
+
+// isModelNotFound reports whether err means the requested model is unknown.
+func isModelNotFound(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.Status == 404 && ae.Type == "not_found_error"
+}
+
+// cliLine is one line of the CLI's stream-json output (only fields we use).
+type cliLine struct {
+	Type              string          `json:"type"`
+	Subtype           string          `json:"subtype"`
+	Event             json.RawMessage `json:"event"`
+	Message           json.RawMessage `json:"message"`
+	IsError           bool            `json:"is_error"`
+	Result            string          `json:"result"`
+	StructuredOutput  json.RawMessage `json:"structured_output"`
+	APIErrorStatus    *int            `json:"api_error_status"`
+	APIErrorType      string          `json:"api_error_type"`
+	Error             json.RawMessage `json:"error"`
+	IsAPIErrorMessage bool            `json:"is_api_error_message"`
+	StopReason        string          `json:"stop_reason"`
+}
+
+// resultError converts an is_error result line into an apiError.
+func (l cliLine) resultError() *apiError {
+	status := 500
+	if l.APIErrorStatus != nil && *l.APIErrorStatus > 0 {
+		status = *l.APIErrorStatus
+	}
+	msg := strings.TrimSpace(l.Result)
+	if msg == "" {
+		msg = "Claude CLI reported an error (" + l.Subtype + ")"
+	}
+	return newAPIError(status, l.APIErrorType, msg)
+}
+
+// cliProcess is a running Claude CLI.
+type cliProcess struct {
+	cmd     *exec.Cmd
+	out     *bufio.Reader
+	stderr  *tailBuffer
+	cancel  context.CancelFunc
+	ctx     context.Context
+	waitErr error
+	once    sync.Once
+}
+
+// startCLI launches the CLI for spec. The process is tied to ctx: when the
+// client goes away, the CLI is terminated.
+func startCLI(ctx context.Context, cfg Config, spec runSpec) (*cliProcess, error) {
+	var cancel context.CancelFunc
+	if cfg.CLITimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, cfg.CLITimeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+
+	args := buildCLIArgs(spec)
+	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
+	cmd.Dir = cfg.WorkDir
+	cmd.Stdin = bytes.NewReader(spec.Stdin)
+	cmd.Env = os.Environ()
+	if spec.MaxTokens > 0 {
+		cmd.Env = append(cmd.Env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
+	}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
+
+	stderr := &tailBuffer{max: 8 * 1024}
+	cmd.Stderr = stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	debugLog("Executing CLI: %s %s", cfg.CLIPath, redactArgs(args))
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, newAPIError(500, "api_error", fmt.Sprintf("failed to start Claude CLI (%s): %v", cfg.CLIPath, err))
+	}
+
+	p := &cliProcess{
+		cmd:    cmd,
+		out:    bufio.NewReaderSize(stdout, 256*1024),
+		stderr: stderr,
+		cancel: cancel,
+		ctx:    ctx,
+	}
+	return p, nil
+}
+
+// next returns the next parsed output line, or io.EOF when the CLI is done.
+// Lines have no length limit.
+func (p *cliProcess) next() (cliLine, error) {
+	for {
+		raw, err := p.out.ReadBytes('\n')
+		raw = bytes.TrimSpace(raw)
+		if len(raw) > 0 {
+			var line cliLine
+			if jerr := json.Unmarshal(raw, &line); jerr != nil {
+				debugLog("Skipping non-JSON CLI output: %s", truncate(string(raw), 200))
+			} else {
+				if debugMode && line.Type != "stream_event" {
+					debugLog("CLI line: %s", truncate(string(raw), 300))
+				}
+				return line, nil
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
+				return cliLine{}, io.EOF
+			}
+			return cliLine{}, err
+		}
 	}
 }
 
-// generateMessageID creates a unique message ID
-func generateMessageID() string {
-	return fmt.Sprintf("msg_%s", randomString(24))
+// wait waits for the process to exit (idempotent) and returns its error.
+func (p *cliProcess) wait() error {
+	p.once.Do(func() {
+		p.waitErr = p.cmd.Wait()
+		p.cancel()
+	})
+	return p.waitErr
 }
 
-// randomString generates a random alphanumeric string
-func randomString(n int) string {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
-		time.Sleep(time.Nanosecond) // Add entropy
+// stop terminates the CLI if it is still running and reaps it.
+func (p *cliProcess) stop() {
+	p.cancel()
+	p.wait()
+}
+
+// exitError describes why the CLI ended without a usable result.
+func (p *cliProcess) exitError() *apiError {
+	err := p.wait()
+	if errors.Is(p.ctx.Err(), context.DeadlineExceeded) {
+		return newAPIError(504, "timeout_error", "Claude CLI timed out")
 	}
-	return string(b)
+	msg := strings.TrimSpace(p.stderr.String())
+	if msg == "" && err != nil {
+		msg = err.Error()
+	}
+	if msg == "" {
+		msg = "Claude CLI exited without a result"
+	}
+	return newAPIError(500, "api_error", "Claude CLI failed: "+msg)
 }
 
-// truncate shortens a string for logging
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, b...)
+	if len(t.buf) > t.max {
+		t.buf = t.buf[len(t.buf)-t.max:]
+	}
+	return len(b), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+// redactArgs shortens long argument values (system prompts, schemas) for logs.
+func redactArgs(args []string) string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = strconv.Quote(truncate(a, 80))
+	}
+	return strings.Join(out, " ")
+}
+
+// truncate shortens a string for logging without splitting UTF-8 characters.
 func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	cut := maxLen
+	for cut > 0 && !utf8RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
+
+func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }

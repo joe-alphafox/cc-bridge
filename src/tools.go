@@ -1,32 +1,93 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
-	"sync/atomic"
 )
 
-// toolIDCounter for generating unique tool IDs
-var toolIDCounter uint64
-
-// ParsedToolCall represents a tool call extracted from CLI response
+// ParsedToolCall represents a tool call extracted from the model's reply.
 type ParsedToolCall struct {
 	Type  string                 `json:"type"`
 	Name  string                 `json:"name"`
 	Input map[string]interface{} `json:"input"`
-	ID    string                 `json:"-"` // Generated, not from JSON
+	ID    string                 `json:"-"` // generated, not from JSON
 }
 
-// generateToolID creates a unique tool use ID
-func generateToolID() string {
-	id := atomic.AddUint64(&toolIDCounter, 1)
-	return fmt.Sprintf("toolu_%d", id)
+const idAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+// randomID returns n cryptographically random base62 characters.
+func randomID(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err) // crypto/rand does not fail on supported platforms
+	}
+	for i, b := range buf {
+		buf[i] = idAlphabet[int(b)%len(idAlphabet)]
+	}
+	return string(buf)
+}
+
+// generateMessageID creates a unique message ID.
+func generateMessageID() string { return "msg_bridge_" + randomID(24) }
+
+// generateToolID creates a unique tool use ID.
+func generateToolID() string { return "toolu_bridge_" + randomID(24) }
+
+// builtinToolSpecs describes Anthropic-defined (schema-less) tools so the
+// model knows their input format. They are emulated like any client tool.
+var builtinToolSpecs = []struct {
+	prefix      string
+	description string
+	schema      map[string]interface{}
+}{
+	{"bash_", "Run a shell command in a persistent bash session on the client's machine.", map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"command": map[string]interface{}{"type": "string", "description": "The bash command to run"},
+			"restart": map[string]interface{}{"type": "boolean", "description": "Restart the bash session"},
+		},
+	}},
+	{"text_editor_", "View, create and edit text files on the client's machine.", map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"command":     map[string]interface{}{"type": "string", "enum": []string{"view", "create", "str_replace", "insert", "undo_edit"}},
+			"path":        map[string]interface{}{"type": "string"},
+			"file_text":   map[string]interface{}{"type": "string", "description": "Content for create"},
+			"old_str":     map[string]interface{}{"type": "string", "description": "Exact text to replace (str_replace)"},
+			"new_str":     map[string]interface{}{"type": "string", "description": "Replacement or inserted text"},
+			"insert_line": map[string]interface{}{"type": "integer", "description": "Line after which to insert (insert)"},
+			"view_range":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "integer"}},
+		},
+		"required": []string{"command", "path"},
+	}},
+}
+
+// describeTools fills in description/schema for Anthropic-defined tools.
+func describeTools(tools []Tool) []Tool {
+	out := make([]Tool, len(tools))
+	for i, t := range tools {
+		out[i] = t
+		if t.Type == "" || t.Type == "custom" || t.InputSchema != nil {
+			continue
+		}
+		for _, spec := range builtinToolSpecs {
+			if strings.HasPrefix(t.Type, spec.prefix) {
+				if out[i].Description == "" {
+					out[i].Description = spec.description
+				}
+				out[i].InputSchema = spec.schema
+			}
+		}
+	}
+	return out
 }
 
 // GenerateToolSystemPrompt creates the system prompt for tool use emulation
 func GenerateToolSystemPrompt(tools []Tool, existingSystem string, toolChoice *ToolChoice) string {
-	toolsJSON, _ := json.MarshalIndent(tools, "", "  ")
+	toolsJSON, _ := json.MarshalIndent(describeTools(tools), "", "  ")
 
 	// Collect valid tool names for the prompt
 	var toolNames []string
@@ -47,6 +108,8 @@ When using a tool, you MUST output EXACTLY this JSON structure:
 {"type":"tool_use","name":"<TOOL_NAME>","input":{<PARAMETERS>}}
 
 Valid tool names: %s
+
+To call several tools at once, output a JSON array of such objects.
 
 Example for a tool named "get_weather" with parameter "location":
 {"type":"tool_use","name":"get_weather","input":{"location":"Tokyo"}}`, string(toolsJSON), toolNamesList)
@@ -100,126 +163,59 @@ Rules:
 
 // ParseToolCalls checks if response contains tool calls and extracts them
 func ParseToolCalls(response string) ([]ParsedToolCall, string, bool) {
-	trimmed := strings.TrimSpace(response)
+	trimmed := stripCodeFence(strings.TrimSpace(response))
 
 	// Quick check: tool calls must start with { or [
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return nil, response, false
 	}
 
-	// Try parsing as a single tool call
-	var single ParsedToolCall
-	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
-		if single.Type == "tool_use" && single.Name != "" {
-			single.ID = generateToolID()
-			return []ParsedToolCall{single}, "", true
+	// Accept one object, an array, or several objects/arrays in a row
+	// (e.g. one per line).
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	var calls []ParsedToolCall
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, response, false
+		}
+		var batch []ParsedToolCall
+		if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+			if json.Unmarshal(raw, &batch) != nil {
+				return nil, response, false
+			}
+		} else {
+			var one ParsedToolCall
+			if json.Unmarshal(raw, &one) != nil {
+				return nil, response, false
+			}
+			batch = []ParsedToolCall{one}
+		}
+		for _, c := range batch {
+			if c.Type != "tool_use" || c.Name == "" {
+				return nil, response, false
+			}
+			if c.Input == nil {
+				c.Input = map[string]interface{}{}
+			}
+			c.ID = generateToolID()
+			calls = append(calls, c)
 		}
 	}
-
-	// Try parsing as array of tool calls
-	var multiple []ParsedToolCall
-	if err := json.Unmarshal([]byte(trimmed), &multiple); err == nil {
-		valid := make([]ParsedToolCall, 0, len(multiple))
-		for _, call := range multiple {
-			if call.Type == "tool_use" && call.Name != "" {
-				call.ID = generateToolID()
-				valid = append(valid, call)
-			}
-		}
-		if len(valid) > 0 {
-			return valid, "", true
-		}
+	if len(calls) > 0 {
+		return calls, "", true
 	}
 
 	// Not a valid tool call, return original response
 	return nil, response, false
 }
 
-// FormatToolUseResponse creates an Anthropic-compatible tool_use response
-func FormatToolUseResponse(calls []ParsedToolCall, req AnthropicRequest, usage Usage) *AnthropicResponse {
-	content := make([]ContentBlock, len(calls))
-	for i, call := range calls {
-		content[i] = ContentBlock{
-			Type:  "tool_use",
-			ID:    call.ID,
-			Name:  call.Name,
-			Input: call.Input,
-		}
-	}
-
-	return &AnthropicResponse{
-		ID:         generateMessageID(),
-		Type:       "message",
-		Role:       "assistant",
-		Content:    content,
-		Model:      req.Model,
-		StopReason: "tool_use",
-		Usage:      usage,
-	}
-}
-
-// ConvertMessagesWithTools converts messages to text prompt, handling tool_use and tool_result
-func ConvertMessagesWithTools(messages []Message) string {
-	var parts []string
-
-	for _, msg := range messages {
-		switch v := msg.Content.(type) {
-		case string:
-			prefix := "User: "
-			if msg.Role == "assistant" {
-				prefix = "Assistant: "
-			}
-			parts = append(parts, prefix+v)
-
-		case []interface{}:
-			for _, block := range v {
-				b, ok := block.(map[string]interface{})
-				if !ok {
-					continue
-				}
-
-				blockType, _ := b["type"].(string)
-
-				switch blockType {
-				case "text":
-					text, _ := b["text"].(string)
-					prefix := "User: "
-					if msg.Role == "assistant" {
-						prefix = "Assistant: "
-					}
-					if text != "" {
-						parts = append(parts, prefix+text)
-					}
-
-				case "tool_use":
-					// Reconstruct the JSON that Claude would have output
-					name, _ := b["name"].(string)
-					input, _ := b["input"].(map[string]interface{})
-					callJSON, _ := json.Marshal(map[string]interface{}{
-						"type":  "tool_use",
-						"name":  name,
-						"input": input,
-					})
-					parts = append(parts, "Assistant: "+string(callJSON))
-
-				case "tool_result":
-					// Format tool result for Claude to see
-					content, _ := b["content"].(string)
-					toolUseID, _ := b["tool_use_id"].(string)
-					if content != "" {
-						parts = append(parts, fmt.Sprintf("[Tool Result for %s]: %s", toolUseID, content))
-					}
-				}
-			}
-		}
-	}
-
-	return strings.Join(parts, "\n\n")
-}
-
-// HasToolsInRequest checks if the request includes tools
+// HasToolsInRequest checks if the request offers tools the model may call.
 func HasToolsInRequest(req AnthropicRequest) bool {
-	return len(req.Tools) > 0
+	return len(req.Tools) > 0 && (req.ToolChoice == nil || req.ToolChoice.Type != "none")
 }
 
 // GenerateToolUseSchema creates a JSON schema to enforce valid tool_use output
@@ -274,105 +270,44 @@ func ShouldUseToolSchema(toolChoice *ToolChoice) bool {
 	return toolChoice.Type == "any" || toolChoice.Type == "tool"
 }
 
-// HasToolResultInMessages checks if messages contain tool_result blocks
-func HasToolResultInMessages(messages []Message) bool {
-	for _, msg := range messages {
-		if blocks, ok := msg.Content.([]interface{}); ok {
-			for _, block := range blocks {
-				if b, ok := block.(map[string]interface{}); ok {
-					if b["type"] == "tool_result" {
-						return true
-					}
-				}
-			}
+// stripCodeFence removes a surrounding ```/```json fence, if present.
+func stripCodeFence(s string) string {
+	if !strings.HasPrefix(s, "```") || !strings.HasSuffix(s, "```") || len(s) < 6 {
+		return s
+	}
+	inner := strings.TrimSuffix(s, "```")
+	if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
+		inner = inner[nl+1:]
+	} else {
+		inner = strings.TrimPrefix(inner, "```")
+	}
+	return strings.TrimSpace(inner)
+}
+
+// applyToolEmulation turns an emulated tool call in a collected reply into
+// tool_use blocks. Thinking blocks are kept in front of the calls.
+func applyToolEmulation(resp *AnthropicResponse) *AnthropicResponse {
+	var text strings.Builder
+	var kept []ContentBlock
+	for _, b := range resp.Content {
+		switch b.Type {
+		case "text":
+			text.WriteString(b.Text)
+		case "thinking", "redacted_thinking", "tool_use":
+			kept = append(kept, b)
 		}
 	}
-	return false
-}
-
-// GenerateThinkingPrompt creates a system prompt that simulates extended thinking
-func GenerateThinkingPrompt(thinking *ThinkingConfig, existingSystem string) string {
-	if thinking == nil || thinking.Type != "enabled" {
-		return existingSystem
+	calls, _, ok := ParseToolCalls(text.String())
+	if !ok {
+		return resp
 	}
-
-	thinkingPrompt := `IMPORTANT: Before answering, you MUST show your reasoning process.
-
-Format your response as follows:
-1. First, wrap your thinking/reasoning in <thinking> tags
-2. Then provide your final answer after the thinking block
-
-Example format:
-<thinking>
-[Your step-by-step reasoning here...]
-</thinking>
-
-[Your final answer here]
-
-Rules:
-- Always include <thinking> tags with your reasoning process
-- Be thorough in your thinking - consider multiple angles
-- The thinking section should be substantive, not just a summary
-- After thinking, provide a clear, direct answer`
-
-	if existingSystem != "" {
-		return thinkingPrompt + "\n\n---\n\n" + existingSystem
+	out := *resp
+	out.Content = kept
+	for _, c := range calls {
+		out.Content = append(out.Content, ContentBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input})
 	}
-	return thinkingPrompt
-}
-
-// ParseThinkingBlocks extracts thinking content from response
-func ParseThinkingBlocks(response string) (thinking string, answer string, hasThinking bool) {
-	// Look for <thinking>...</thinking> blocks
-	startTag := "<thinking>"
-	endTag := "</thinking>"
-
-	startIdx := strings.Index(response, startTag)
-	if startIdx == -1 {
-		return "", response, false
+	if resp.StopReason != "max_tokens" {
+		out.StopReason = "tool_use"
 	}
-
-	endIdx := strings.Index(response, endTag)
-	if endIdx == -1 {
-		return "", response, false
-	}
-
-	thinking = strings.TrimSpace(response[startIdx+len(startTag) : endIdx])
-
-	// Get the content after the thinking block
-	afterThinking := strings.TrimSpace(response[endIdx+len(endTag):])
-
-	return thinking, afterThinking, true
-}
-
-// FormatThinkingResponse creates an Anthropic response with thinking blocks
-func FormatThinkingResponse(thinking, answer string, req AnthropicRequest, usage Usage) *AnthropicResponse {
-	content := []ContentBlock{}
-
-	if thinking != "" {
-		content = append(content, ContentBlock{
-			Type:     "thinking",
-			Thinking: thinking,
-		})
-	}
-
-	content = append(content, ContentBlock{
-		Type: "text",
-		Text: answer,
-	})
-
-	return &AnthropicResponse{
-		ID:         generateMessageID(),
-		Type:       "message",
-		Role:       "assistant",
-		Content:    content,
-		Model:      req.Model,
-		StopReason: "end_turn",
-		Usage:      usage,
-	}
-}
-
-// HasThinkingEnabled checks if thinking is enabled in the request
-func HasThinkingEnabled(req AnthropicRequest) bool {
-	return req.Thinking != nil && req.Thinking.Type == "enabled"
+	return &out
 }

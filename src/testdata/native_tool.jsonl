@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","model":"claude-haiku-5-5"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_native","model":"claude-haiku-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":660,"cache_read_input_tokens":1176,"output_tokens":1}}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01Upstream","name":"get_weather","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"locati"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"on\":\"Tokyo\"}"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"<tool_use_error>Error: No such tool available: get_weather</tool_use_error>","is_error":true,"tool_use_id":"toolu_01Upstream"}]}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":52}}}
+{"type":"stream_event","event":{"type":"message_stop"}}

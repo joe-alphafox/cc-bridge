@@ -28,14 +28,14 @@ A complete guide to setting up and using CC-Bridge.
 CC-Bridge requires the official Claude Code CLI to be installed and authenticated.
 
 ```bash
-# Install via npm
-npm install -g @anthropic-ai/claude-code
+# Native installer (macOS / Linux / WSL)
+curl -fsSL https://claude.ai/install.sh | bash
 
 # Verify installation
 claude --version
 ```
 
-If you don't have npm, install Node.js first from [nodejs.org](https://nodejs.org/).
+See the [Claude Code setup docs](https://code.claude.com/docs/en/setup) for other platforms and installation methods. CC-Bridge relies on recent CLI flags (`--include-partial-messages`, `--input-format stream-json`, `--safe-mode`, `--effort`), so keep the CLI up to date.
 
 ### 2. Authenticate Claude Code
 
@@ -60,7 +60,7 @@ You should see a JSON response with the model's reply.
 
 ### 3. Install Go (for building from source)
 
-If you're building from source, you need Go 1.21 or later:
+If you're building from source, you need Go 1.25 or later:
 
 ```bash
 # Check if Go is installed
@@ -113,8 +113,8 @@ CC_BRIDGE_DEBUG=true ./build/ccbridge
 
 You should see:
 ```
-2024/01/09 10:00:00 CC-Bridge starting on 0.0.0.0:8321
-2024/01/09 10:00:00 Debug mode: false
+2026/01/09 10:00:00 CC Bridge 0.2.0 starting on 127.0.0.1:8321 (max concurrency 4, auth false)
+2026/01/09 10:00:00 Debug mode: false
 ```
 
 ### Command-Line Flags
@@ -122,7 +122,10 @@ You should see:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--port` | `8321` | Server port |
-| `--host` | `0.0.0.0` | Bind address |
+| `--host` | `127.0.0.1` | Bind address |
+| `--api-key` | none | Require this key in `x-api-key` or `Authorization: Bearer` |
+| `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without `--api-key` |
+| `--max-concurrency` | `4` | Maximum number of Claude CLI processes at once; extra requests wait |
 
 ### Environment Variables
 
@@ -131,10 +134,24 @@ Environment variables are used as fallbacks when flags are not provided.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CC_BRIDGE_PORT` | `8321` | Server port |
-| `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
+| `CC_BRIDGE_HOST` | `127.0.0.1` | Bind address |
+| `CC_BRIDGE_API_KEY` | none | Same as `--api-key` |
+| `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
+| `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
+| `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` sends the exact model ID to the CLI; `alias` maps it to `fable`/`opus`/`sonnet`/`haiku` |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
+
+### Exposing CC-Bridge on your network
+
+By default CC-Bridge only listens on `127.0.0.1`. To listen on another address you must set an API key (or explicitly opt out with `--allow-unauthenticated`):
+
+```bash
+./build/ccbridge --host 0.0.0.0 --api-key "$(openssl rand -hex 24)"
+```
+
+Clients then pass that key as their Anthropic API key (the SDKs send it as `x-api-key`).
 
 ---
 
@@ -154,7 +171,7 @@ const client = new Anthropic({
 
 // Non-streaming
 const message = await client.messages.create({
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-5',
   max_tokens: 1024,
   messages: [{ role: 'user', content: 'Hello!' }],
 });
@@ -162,7 +179,7 @@ console.log(message.content[0].text);
 
 // Streaming
 const stream = await client.messages.create({
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-5',
   max_tokens: 1024,
   messages: [{ role: 'user', content: 'Count to 5' }],
   stream: true,
@@ -187,7 +204,7 @@ client = anthropic.Anthropic(
 
 # Non-streaming
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Hello!"}]
 )
@@ -195,7 +212,7 @@ print(message.content[0].text)
 
 # Streaming
 with client.messages.stream(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Count to 5"}]
 ) as stream:
@@ -210,7 +227,7 @@ with client.messages.stream(
 curl -X POST http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "claude-sonnet-4-20250514",
+    "model": "claude-sonnet-5-5",
     "max_tokens": 1024,
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
@@ -219,7 +236,7 @@ curl -X POST http://localhost:8321/v1/messages \
 curl -N http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "claude-sonnet-4-20250514",
+    "model": "claude-sonnet-5-5",
     "max_tokens": 1024,
     "messages": [{"role": "user", "content": "Count to 5"}],
     "stream": true
@@ -232,11 +249,9 @@ curl -N http://localhost:8321/v1/messages \
 
 ### Models
 
-| Model | API Name | Notes |
-|-------|----------|-------|
-| Claude Opus 4.5 | `claude-opus-4-5-20251101` | Most capable |
-| Claude Sonnet 4 | `claude-sonnet-4-20250514` | Balanced |
-| Claude Haiku 3.5 | `claude-haiku-3-5-20241022` | Fastest |
+Any model your Claude Code login can use works. The exact model ID you send (for example `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) is passed to the CLI as-is, and the response reports the model that actually answered. You can also send the CLI aliases `fable`, `opus`, `sonnet` and `haiku`.
+
+If the CLI does not know an ID (for example a retired model such as `claude-3-5-haiku-20241022`), CC-Bridge retries once with the alias of the same family. Names that are not Claude model IDs (e.g. `gpt-4o`) are mapped to `sonnet`. Set `CC_BRIDGE_MODEL_MODE=alias` to always map to family aliases, as older versions did.
 
 ### Request Parameters
 
@@ -246,17 +261,25 @@ curl -N http://localhost:8321/v1/messages \
 | `messages` | ✅ | Required, including vision (images) and documents (PDF) |
 | `system` | ✅ | System prompt |
 | `stream` | ✅ | SSE streaming |
-| `tools` | ✅ | Emulated via prompt engineering |
-| `tool_choice` | ✅ | `auto`, `any`, `tool` - enforced via JSON schema |
-| `output_format` | ✅ | JSON schema for structured output |
-| `thinking` | ✅ Simulated | Works via prompt engineering |
-| `max_tokens` | ⚠️ | Accepted but ignored (CLI limitation) |
+| `system` | ✅ | String or array of text blocks (`cache_control` is ignored) |
+| `tools` | ✅ | Emulated; never executed on the bridge machine |
+| `tool_choice` | ✅ | `auto`, `any`, `tool`, `none` (`any`/`tool` enforced via JSON schema) |
+| `output_config.format` / `output_format` | ✅ | JSON schema for structured output, validated by the CLI |
+| `output_config.effort` | ✅ | Passed to the CLI as `--effort` |
+| `thinking` | ✅ | `budget_tokens` is mapped to `--effort`; real thinking blocks are returned when requested (see below) |
+| `max_tokens` | ✅ | Enforced; the response stops with `stop_reason: "max_tokens"` |
 | `temperature` | ⚠️ | Accepted but ignored (CLI limitation) |
 | `top_p` | ⚠️ | Accepted but ignored (CLI limitation) |
 | `top_k` | ⚠️ | Accepted but ignored (CLI limitation) |
 | `stop_sequences` | ⚠️ | Accepted but ignored (CLI limitation) |
 
-**Note:** Sampling parameters (temperature, top_p, top_k, max_tokens, stop_sequences) are accepted for SDK compatibility but have no effect because the Claude CLI doesn't expose these flags. Claude uses its default sampling behavior.
+**Note:** Sampling parameters (temperature, top_p, top_k, stop_sequences) are accepted for SDK compatibility but have no effect because the Claude CLI doesn't expose them.
+
+**Usage:** `usage` reports `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens` as returned by the API.
+
+### Extended thinking
+
+Thinking blocks are only returned when the request sets `thinking` (`enabled` or `adaptive`); otherwise they are filtered out. A `budget_tokens` value is mapped to the CLI's effort level (< 4k → `low`, < 16k → `medium`, < 32k → `high`, < 64k → `xhigh`, otherwise `max`); `output_config.effort` takes precedence. The CLI does not expose the thinking text itself, so thinking blocks carry an empty `thinking` field and a valid `signature`.
 
 ### Vision Support
 
@@ -264,7 +287,7 @@ CC-Bridge supports sending images via the standard Anthropic API format:
 
 ```json
 {
-  "model": "claude-sonnet-4-20250514",
+  "model": "claude-sonnet-5-5",
   "messages": [{
     "role": "user",
     "content": [
@@ -282,7 +305,7 @@ CC-Bridge supports sending images via the standard Anthropic API format:
 }
 ```
 
-Images are automatically extracted to temporary files and processed by the CLI's Read tool. Both base64-encoded images and URL images are supported.
+Images and documents are passed to the CLI as native content blocks (no temporary files, no extra tool round trip). Both base64 and URL sources are supported.
 
 ### Document Support (PDF)
 
@@ -290,7 +313,7 @@ CC-Bridge supports PDF documents via the standard Anthropic API format:
 
 ```json
 {
-  "model": "claude-sonnet-4-20250514",
+  "model": "claude-sonnet-5-5",
   "messages": [{
     "role": "user",
     "content": [
@@ -310,14 +333,14 @@ CC-Bridge supports PDF documents via the standard Anthropic API format:
 
 ### Structured Output
 
-Request JSON-formatted responses using the `output_format` parameter:
+Request JSON-formatted responses using `output_config.format` (or the older `output_format` parameter):
 
 ```python
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Extract name and email from: John Smith, john@example.com"}],
-    output_format={
+    output_config={"format": {
         "type": "json_schema",
         "schema": {
             "type": "object",
@@ -327,7 +350,7 @@ message = client.messages.create(
             },
             "required": ["name", "email"]
         }
-    }
+    }}
 )
 # Returns: {"name": "John Smith", "email": "john@example.com"}
 ```
@@ -345,7 +368,7 @@ CC-Bridge fully supports Anthropic's tool use API through emulation. Your existi
 
 ```javascript
 const message = await client.messages.create({
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-5',
   max_tokens: 1024,
   tools: [{
     name: 'get_weather',
@@ -369,7 +392,7 @@ const message = await client.messages.create({
 
 // Execute your tool, then send the result back:
 const result = await client.messages.create({
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-5',
   max_tokens: 1024,
   tools: [...],
   messages: [
@@ -384,9 +407,11 @@ const result = await client.messages.create({
 });
 ```
 
-**How it works:** CC-Bridge injects your tool schemas into the system prompt and instructs Claude to output tool calls in Anthropic's native JSON format. This works reliably because Claude is already trained on this format.
+**How it works:** CC-Bridge injects your tool schemas into the system prompt and instructs Claude to output tool calls in Anthropic's native JSON format. If Claude calls one of your tools natively instead, that call is passed through as a `tool_use` block too. Tools are never executed on the bridge machine: the CLI runs with no built-in tools at all, and Anthropic-defined tools such as `bash_20250124` or `text_editor_20250728` are emulated like any other client tool.
 
-**Note:** Each tool call round-trip requires a separate CLI invocation (~100-200ms overhead).
+When streaming, a plain-text reply is streamed as it is generated; a reply that turns out to be a tool call is collected and sent as `tool_use` blocks.
+
+**Note:** Each tool call round-trip requires a separate CLI invocation (a second or two of overhead).
 
 ---
 
@@ -396,7 +421,7 @@ const result = await client.messages.create({
 
 The Claude CLI is not in your PATH. Either:
 
-1. Install it: `npm install -g @anthropic-ai/claude-code`
+1. Install it: `curl -fsSL https://claude.ai/install.sh | bash`
 2. Or set the full path: `CLAUDE_CLI_PATH=/path/to/claude ./cc-bridge`
 
 ### "CLI execution failed: authentication required"
@@ -410,7 +435,7 @@ claude
 
 ### Requests are slow
 
-Each request spawns a new CLI process, which has overhead. This is expected behavior. For faster responses:
+Each request spawns a new CLI process, which has overhead, and at most `--max-concurrency` processes run at once (others wait). For faster responses:
 
 - Use Haiku model for quick tasks
 - Keep prompts concise
@@ -423,7 +448,7 @@ Ensure your HTTP client supports Server-Sent Events (SSE). Some HTTP libraries d
 ```bash
 curl -N http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
-  -d '{"model":"claude-haiku-3-5-20241022","messages":[{"role":"user","content":"Hi"}],"stream":true}'
+  -d '{"model":"claude-haiku-5-5","max_tokens":256,"messages":[{"role":"user","content":"Hi"}],"stream":true}'
 ```
 
 ### Debug mode
@@ -512,13 +537,17 @@ launchctl load ~/Library/LaunchAgents/com.ccbridge.plist
 
 ## Security Considerations
 
-1. **Local use only**: CC-Bridge binds to `0.0.0.0` by default. For local-only access, set `CC_BRIDGE_HOST=127.0.0.1`.
+1. **Local by default**: CC-Bridge binds to `127.0.0.1`. It refuses to listen on any other address unless `--api-key` is set (or you pass `--allow-unauthenticated`).
 
-2. **No authentication**: CC-Bridge doesn't validate API keys. Anyone who can reach the server can use it.
+2. **Authentication**: with `--api-key`, requests must send the key as `x-api-key` or `Authorization: Bearer`. `/health` stays open.
 
-3. **Credential storage**: Your Claude credentials are managed by the Claude CLI, stored in `~/.claude/`.
+3. **No local execution**: the CLI runs with no built-in tools, `--permission-mode dontAsk`, and without permission bypass flags. Client tools are emulated and never run on the bridge machine.
 
-4. **Network exposure**: Don't expose CC-Bridge to the public internet without additional authentication.
+4. **Isolation**: the CLI runs in an empty temporary directory with `--safe-mode`, `--setting-sources ""`, `--strict-mcp-config` and `--disable-slash-commands`, so your CLAUDE.md files, hooks, plugins, skills and MCP servers are not loaded into requests.
+
+5. **Credential storage**: Your Claude credentials are managed by the Claude CLI.
+
+6. **Network exposure**: Don't expose CC-Bridge to the public internet.
 
 ---
 
