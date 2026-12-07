@@ -285,6 +285,8 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` (exact model IDs, alias fallback) or `alias` |
 | `CC_BRIDGE_TOOL_MODE` | `native` | `native` (client tools as real tools) or `emulate` (prompt-based tool emulation for every request) |
 | `CC_BRIDGE_MODELS_TTL` | `10m` | Cache lifetime of the `/v1/models` list |
+| `CC_BRIDGE_QUEUE_TIMEOUT` | `60s` | Longest wait for a free CLI slot; then `529 overloaded_error` (clients retry) |
+| `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | How often the self-check runs (`0`: only at startup); `/health` returns 503 while it fails |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |

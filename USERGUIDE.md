@@ -140,6 +140,8 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_MAX_CONCURRENCY` | `8` | Same as `--max-concurrency` |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` sends the exact model ID to the CLI; `alias` maps it to `fable`/`opus`/`sonnet`/`haiku` |
 | `CC_BRIDGE_MODELS_TTL` | `10m` | How long the `/v1/models` list is cached |
+| `CC_BRIDGE_QUEUE_TIMEOUT` | `60s` | Longest wait for a free CLI slot; then `529 overloaded_error` (clients retry) |
+| `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | How often the self-check runs (`0`: only at startup); `/health` returns 503 while it fails |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -370,7 +372,8 @@ message = client.messages.create(
 | `/v1/models` | GET | List the models your Claude Code login can use (`limit`, `after_id`, `before_id`) |
 | `/v1/models/{model_id}` | GET | Get one model by ID or alias (e.g. `opus`, `haiku`) |
 | `/models`, `/models/{model_id}` | GET | Same as above, without the `/v1` prefix |
-| `/health` | GET | Health check |
+| `/health` | GET | Health check: `OK`, or `503` while the latest self-check fails (no key needed) |
+| `/stats` | GET | Usage since start: requests, token totals, cache hit ratio, per-model counts, slots in use and queued, latest self-check (needs the API key) |
 
 ### Tool Use Support
 
@@ -515,7 +518,23 @@ CC_BRIDGE_PORT=8321
 CC_BRIDGE_API_KEY=...
 ```
 
-After editing it, run `systemctl --user restart cc-bridge`. Logs: `journalctl --user -u cc-bridge -f`. At startup the bridge checks that the Claude CLI is installed, supports the flags it needs and is logged in, and logs `Self-check OK` or `SELF-CHECK FAILED` with the reason; check this after a Claude Code update.
+After editing it, run `systemctl --user restart cc-bridge`. Logs: `journalctl --user -u cc-bridge -f`. At startup the bridge checks that the Claude CLI is installed, supports the flags it needs and is logged in, and logs `Self-check OK` or `SELF-CHECK FAILED` with the reason. The check repeats every hour (`CC_BRIDGE_SELFCHECK_INTERVAL`), so a Claude Code update that breaks the bridge, or an expired login, shows up without a restart: `/health` then returns 503 and `/stats` shows the reason.
+
+Every request is logged when it finishes, with its token usage:
+
+```
+Request ok: mode=native model=claude-opus-5-5 stream=true session=0f0d1c98 stop=tool_use in=2 cache_read=45120 cache_write=1530 out=210 dur=3.4s
+```
+
+`session` is the start of Claude Code's session ID, so the requests of one Claude Code session can be followed. `cache_read` growing turn by turn while `cache_write` stays small means the prompt cache is working. Totals are on `/stats`:
+
+```bash
+curl -s http://localhost:8321/stats -H "x-api-key: $KEY"
+```
+
+When all `--max-concurrency` CLI slots stay busy for `CC_BRIDGE_QUEUE_TIMEOUT` (60s), further requests get `529 overloaded_error`, which Claude Code and the SDKs retry automatically.
+
+Temporary files (the CLI's working directory and per-request session files) live in `$TMPDIR/ccbridge-<uid>/<pid>-*` and are removed on exit; those of a process that was killed are removed at the next start.
 
 User services normally run only while you are logged in. To start the bridge at boot:
 

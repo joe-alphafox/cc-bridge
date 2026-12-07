@@ -29,6 +29,7 @@ type server struct {
 	cfg     Config
 	sem     chan struct{}
 	catalog modelCatalog
+	stats   *serverStats
 }
 
 func newServer(cfg Config) *server {
@@ -41,7 +42,10 @@ func newServer(cfg Config) *server {
 	if cfg.SessionDir == "" {
 		cfg.SessionDir = os.TempDir()
 	}
-	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency)}
+	if cfg.QueueTimeout <= 0 {
+		cfg.QueueTimeout = 60 * time.Second
+	}
+	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats()}
 }
 
 func (s *server) routes() http.Handler {
@@ -52,7 +56,8 @@ func (s *server) routes() http.Handler {
 	// Some clients append /models to a base URL without /v1.
 	mux.Handle("/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.Handle("/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
-	mux.HandleFunc("/health", handleHealth)
+	mux.Handle("/stats", s.requireAuth(http.HandlerFunc(s.handleStats)))
+	mux.HandleFunc("/health", s.handleHealth)
 	return mux
 }
 
@@ -77,11 +82,33 @@ func (s *server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-// acquire waits for a free CLI slot or until the client gives up.
+// errOverloaded is returned when no CLI slot frees up within QueueTimeout.
+var errOverloaded = newAPIError(529, "overloaded_error", "The bridge is busy: all Claude CLI slots are in use. Try again shortly.")
+
+// acquire waits for a free CLI slot, at most QueueTimeout (then
+// errOverloaded, so clients retry instead of hanging) or until the client
+// gives up.
 func (s *server) acquire(ctx context.Context) error {
 	select {
 	case s.sem <- struct{}{}:
 		return nil
+	default:
+	}
+	s.stats.mu.Lock()
+	s.stats.queued++
+	s.stats.mu.Unlock()
+	defer func() {
+		s.stats.mu.Lock()
+		s.stats.queued--
+		s.stats.mu.Unlock()
+	}()
+	timer := time.NewTimer(s.cfg.QueueTimeout)
+	defer timer.Stop()
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-timer.C:
+		return errOverloaded
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -212,8 +239,17 @@ func (s *server) handleLegacy(w http.ResponseWriter, r *http.Request, req Anthro
 // call JSON in the reply into tool_use blocks.
 func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool) {
 	ctx := r.Context()
-	if err := s.acquire(ctx); err != nil {
-		return // client went away while queued
+	rec := newRequestRecord(r, req)
+	rec.mode = "native"
+	if spec.Resume == "" {
+		rec.mode = "legacy"
+	}
+	var err error
+	defer func() { s.finishRequest(ctx, rec, err) }()
+
+	if err = s.acquire(ctx); err != nil {
+		s.writeAcquireError(w, ctx, err)
+		return
 	}
 	defer s.release()
 
@@ -225,7 +261,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 		if emulatedTools {
 			sink = newToolStreamer(sse)
 		}
-		if err := s.run(ctx, spec, fallback, opts, sink); err != nil {
+		if err = s.run(ctx, spec, fallback, opts, &meter{out: sink, rec: rec}); err != nil {
 			s.logRunError(ctx, err)
 			sse.fail(err)
 		}
@@ -234,7 +270,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 
 	// Everything else is collected first.
 	col := newCollector()
-	if err := s.run(ctx, spec, fallback, opts, col); err != nil {
+	if err = s.run(ctx, spec, fallback, opts, col); err != nil {
 		s.logRunError(ctx, err)
 		ae := asAPIError(err)
 		writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
@@ -244,13 +280,23 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 	if emulatedTools {
 		resp = applyToolEmulation(resp)
 	}
+	rec.observeResponse(resp)
 	if req.Stream {
-		if err := emitFullMessage(newSSESink(w), resp); err != nil {
+		if err = emitFullMessage(newSSESink(w), resp); err != nil {
 			s.logRunError(ctx, err)
 		}
 		return
 	}
 	writeJSON(w, resp)
+}
+
+// writeAcquireError answers a request that got no CLI slot.
+func (s *server) writeAcquireError(w http.ResponseWriter, ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return // client went away while queued
+	}
+	ae := asAPIError(err)
+	writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
 }
 
 func (s *server) logRunError(ctx context.Context, err error) {
@@ -429,8 +475,14 @@ func structuredToolResult(raw json.RawMessage) (ok bool, isResult bool) {
 	return false, false
 }
 
-// handleHealth handles GET /health.
-func handleHealth(w http.ResponseWriter, r *http.Request) {
+// handleHealth handles GET /health: 503 when the latest self-check failed
+// (details on /stats, which requires the API key).
+func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if c := s.lastCheck(); c != nil && !c.OK {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("UNHEALTHY: self-check failed at " + c.CheckedAt.UTC().Format(time.RFC3339)))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))
 }

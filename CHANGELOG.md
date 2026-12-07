@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+### Operations
+- Every request is logged when it finishes with its mode, model, Claude Code session, stop reason, token usage (input, cache read, cache write, output) and duration.
+- New `GET /stats` (API key required): request counts, token totals, prompt cache hit ratio, per-model usage, CLI slots in use and queued, latest self-check.
+- The self-check repeats every hour (`CC_BRIDGE_SELFCHECK_INTERVAL`) and always asks the CLI afresh; `/health` returns 503 while it fails.
+- Requests wait at most `CC_BRIDGE_QUEUE_TIMEOUT` (60s) for a free CLI slot, then get `529 overloaded_error`, which clients retry.
+- Temporary files are kept per process in `$TMPDIR/ccbridge-<uid>/<pid>-*`; files left by a killed process (and the CLI's scratch directory for it) are removed at the next start.
+
+### Verified with Claude Code
+- Agent subagents, `/compact`, reading images, `[1m]` model names and the client's own MCP servers (`mcp__server__tool`) work through the bridge.
+
 ## 0.3.0
 
 ### Native tool calls and multi-turn
