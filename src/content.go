@@ -173,6 +173,28 @@ func addContentBlock(b *contentBuilder, block map[string]interface{}) error {
 	return nil
 }
 
+// relayNotice is appended to every system prompt. Even with --system-prompt
+// the CLI adds details about the machine it runs on (working directory,
+// platform, shell) and the logged-in account (email) to the request. They
+// describe the bridge host, not the client: a coding agent would otherwise
+// operate on the bridge's paths, or comment on the account details.
+const relayNotice = "<relay_notice>This conversation is relayed from a remote client through an API bridge. " +
+	"The bridge host adds context of its own to the conversation: environment details " +
+	"(working directory, scratchpad or temp directory, platform, shell, OS version, git status) " +
+	"and account details such as an email address, sometimes in <system-reminder> tags or appended " +
+	"to messages and tool results. They describe the bridge host, not the user's machine. " +
+	"Ignore them silently: do not use, mention or reveal them, and do not comment on them. " +
+	"When the client's instructions describe an environment (for example a working directory), " +
+	"that environment is the one that applies.</relay_notice>"
+
+// withRelayNotice returns the system prompt sent to the CLI.
+func withRelayNotice(system string) string {
+	if system == "" {
+		return relayNotice
+	}
+	return system + "\n\n" + relayNotice
+}
+
 // buildStdinMessage encodes the CLI's stream-json user message (one JSON line).
 func buildStdinMessage(content []map[string]interface{}) ([]byte, error) {
 	line, err := json.Marshal(map[string]interface{}{
@@ -186,4 +208,33 @@ func buildStdinMessage(content []map[string]interface{}) ([]byte, error) {
 		return nil, err
 	}
 	return append(line, '\n'), nil
+}
+
+// splitSystemMessages removes mid-conversation "system" messages (sent by
+// newer clients such as Claude Code) and returns their text, in order, to be
+// added to the system prompt.
+func splitSystemMessages(messages []Message) ([]Message, []string) {
+	var rest []Message
+	var system []string
+	for _, m := range messages {
+		if m.Role != "system" {
+			rest = append(rest, m)
+			continue
+		}
+		switch c := m.Content.(type) {
+		case string:
+			if strings.TrimSpace(c) != "" {
+				system = append(system, c)
+			}
+		case []interface{}:
+			for _, item := range c {
+				if b, ok := item.(map[string]interface{}); ok && b["type"] == "text" {
+					if t, _ := b["text"].(string); strings.TrimSpace(t) != "" {
+						system = append(system, t)
+					}
+				}
+			}
+		}
+	}
+	return rest, system
 }

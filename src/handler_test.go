@@ -20,6 +20,8 @@ type fakeCLI struct {
 	logFile string
 	stdin   string
 	envFile string
+	session string
+	envAll  string
 }
 
 func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI {
@@ -35,13 +37,17 @@ func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI
 		logFile: filepath.Join(dir, "args.log"),
 		stdin:   filepath.Join(dir, "stdin.jsonl"),
 		envFile: filepath.Join(dir, "env.txt"),
+		session: filepath.Join(dir, "session.jsonl"),
+		envAll:  filepath.Join(dir, "envall.txt"),
 	}
 	t.Setenv("FAKE_CLI_FIXTURE", fixturePath)
 	t.Setenv("FAKE_CLI_LOG", f.logFile)
 	t.Setenv("FAKE_CLI_STDIN", f.stdin)
 	t.Setenv("FAKE_CLI_ENV", f.envFile)
+	t.Setenv("FAKE_CLI_SESSION", f.session)
+	t.Setenv("FAKE_CLI_ENVALL", f.envAll)
 
-	cfg := Config{CLIPath: script, WorkDir: t.TempDir(), MaxConcurrency: 2, ModelMode: "passthrough"}
+	cfg := Config{CLIPath: script, WorkDir: t.TempDir(), SessionDir: t.TempDir(), MaxConcurrency: 2, ModelMode: "passthrough"}
 	for _, m := range cfgMods {
 		m(&cfg)
 	}
@@ -68,6 +74,55 @@ func (f *fakeCLI) post(body string, headers ...string) *http.Response {
 func (f *fakeCLI) calls() []string {
 	data, _ := os.ReadFile(f.logFile)
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// stdinContent returns the user turn's content blocks (legacy mode).
+func (f *fakeCLI) stdinContent() []interface{} {
+	f.t.Helper()
+	return f.stdinMessage()["message"].(map[string]interface{})["content"].([]interface{})
+}
+
+// sessionEntries returns the session file the CLI was asked to resume.
+func (f *fakeCLI) sessionEntries() []map[string]interface{} {
+	f.t.Helper()
+	data, err := os.ReadFile(f.session)
+	if err != nil {
+		f.t.Fatalf("session file not recorded: %v", err)
+	}
+	var out []map[string]interface{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			f.t.Fatalf("bad session line: %v\n%s", err, line)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// sessionContent returns the role and content of each session message.
+func (f *fakeCLI) sessionContent() ([]string, [][]interface{}) {
+	var roles []string
+	var contents [][]interface{}
+	for _, e := range f.sessionEntries() {
+		msg := e["message"].(map[string]interface{})
+		roles = append(roles, msg["role"].(string))
+		contents = append(contents, msg["content"].([]interface{}))
+	}
+	return roles, contents
+}
+
+// argValue returns the value following flag in a recorded CLI call.
+func argValue(call, flag string) string {
+	i := strings.Index(call, flag+" ")
+	if i < 0 {
+		return ""
+	}
+	rest := call[i+len(flag)+1:]
+	if j := strings.Index(rest, " --"); j >= 0 {
+		return rest[:j]
+	}
+	return rest
 }
 
 func (f *fakeCLI) stdinMessage() map[string]interface{} {
@@ -175,10 +230,24 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	if env, _ := os.ReadFile(f.envFile); string(env) != "100" {
 		t.Errorf("CLAUDE_CODE_MAX_OUTPUT_TOKENS = %q, want 100", env)
 	}
-	stdin := f.stdinMessage()
-	content := stdin["message"].(map[string]interface{})["content"].([]interface{})
-	if len(content) != 1 || content[0].(map[string]interface{})["text"] != "Say hi" {
-		t.Errorf("stdin content = %v", content)
+	if !strings.Contains(args, "--resume ") || !strings.Contains(argValue(args, "--system-prompt"), relayNotice) {
+		t.Errorf("native mode: want --resume and the relay notice in the system prompt: %s", args)
+	}
+	roles, contents := f.sessionContent()
+	if len(roles) != 1 || roles[0] != "user" || contents[0][0].(map[string]interface{})["text"] != "Say hi" {
+		t.Errorf("session = %v %v", roles, contents)
+	}
+	if note, _ := contents[0][len(contents[0])-1].(map[string]interface{})["text"].(string); !strings.Contains(note, "Relay note") {
+		t.Errorf("final user message must end with the host note: %v", contents[0])
+	}
+	env, _ := os.ReadFile(f.envAll)
+	for _, want := range []string{"CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1", "ENABLE_TOOL_SEARCH=false"} {
+		if !strings.Contains(string(env), want) {
+			t.Errorf("env missing %s: %s", want, env)
+		}
+	}
+	if strings.Contains(string(env), "CLAUDE_AGENT_SDK_MCP_NO_PREFIX") {
+		t.Errorf("no client tools, no MCP env expected: %s", env)
 	}
 }
 
@@ -274,8 +343,10 @@ func TestMessages_ForcedToolChoice(t *testing.T) {
 	}
 }
 
+func emulateTools(c *Config) { c.ToolMode = "emulate" }
+
 func TestMessages_ToolCallStreaming(t *testing.T) {
-	f := newFakeCLI(t, "tool_auto.jsonl")
+	f := newFakeCLI(t, "tool_auto.jsonl", emulateTools)
 	body := `{"model":"haiku","stream":true,"messages":[{"role":"user","content":"Weather?"}],
 		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`
 	events := readSSE(t, f.post(body))
@@ -370,19 +441,20 @@ func TestMessages_MultiTurnWithImage(t *testing.T) {
 		{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="},"cache_control":{"type":"ephemeral"}},{"type":"text","text":"What is in the image?"}]}]}`
 	decodeMessage(t, f.post(body))
 
-	content := f.stdinMessage()["message"].(map[string]interface{})["content"].([]interface{})
-	if len(content) != 3 {
-		t.Fatalf("expected text, image, text blocks; got %v", content)
+	roles, contents := f.sessionContent()
+	if strings.Join(roles, ",") != "user,assistant,user" || len(contents[2]) != 3 {
+		t.Fatalf("session = %v %v", roles, contents)
 	}
-	first := content[0].(map[string]interface{})["text"].(string)
-	for _, want := range []string{"User:", "Remember the number 7.", "Assistant:", "OK."} {
-		if !strings.Contains(first, want) {
-			t.Errorf("transcript missing %q: %s", want, first)
-		}
+	if contents[0][0].(map[string]interface{})["text"] != "Remember the number 7." || contents[1][0].(map[string]interface{})["text"] != "OK." {
+		t.Errorf("history = %v", contents)
 	}
-	img := content[1].(map[string]interface{})
+	img := contents[2][0].(map[string]interface{})
 	if img["type"] != "image" || img["cache_control"] != nil {
 		t.Errorf("image block = %v", img)
+	}
+	entries := f.sessionEntries()
+	if entries[0]["parentUuid"] != nil || entries[1]["parentUuid"] != entries[0]["uuid"] || entries[2]["parentUuid"] != entries[1]["uuid"] {
+		t.Errorf("session entries are not chained: %v", entries)
 	}
 	if !strings.Contains(f.calls()[0], "--system-prompt Part one.") {
 		t.Errorf("system array not flattened: %s", f.calls()[0])
@@ -495,7 +567,7 @@ func TestMessages_NativeClientToolCall(t *testing.T) {
 			t.Fatalf("forced=%v: response = %+v", forced, msg)
 		}
 		b := msg.Content[0]
-		if b.Type != "tool_use" || b.Name != "get_weather" || b.Input.(map[string]interface{})["location"] != "Tokyo" || b.ID == "toolu_01Upstream" {
+		if b.Type != "tool_use" || b.Name != "get_weather" || b.Input.(map[string]interface{})["location"] != "Tokyo" || b.ID != "toolu_01Upstream" {
 			t.Errorf("forced=%v: tool block = %+v", forced, b)
 		}
 	}
@@ -529,5 +601,160 @@ func TestMessages_StructuredOutputAfterPlainTextReply(t *testing.T) {
 	}
 	if msg.Usage.OutputTokens <= 24 {
 		t.Errorf("usage should cover both API calls: %+v", msg.Usage)
+	}
+}
+
+func (f *fakeCLI) get(path string, headers ...string) *http.Response {
+	f.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, f.srv.URL+path, nil)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		f.t.Fatalf("request failed: %v", err)
+	}
+	f.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+type modelList struct {
+	Data    []ModelInfo `json:"data"`
+	HasMore bool        `json:"has_more"`
+	FirstID *string     `json:"first_id"`
+	LastID  *string     `json:"last_id"`
+}
+
+func decodeModels(t *testing.T, resp *http.Response) modelList {
+	t.Helper()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	var l modelList
+	if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestModels_List(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	l := decodeModels(t, f.get("/v1/models?limit=100"))
+
+	var ids []string
+	for _, m := range l.Data {
+		ids = append(ids, m.ID)
+		if m.Type != "model" || m.DisplayName == "" || m.CreatedAt == "" {
+			t.Errorf("incomplete model object: %+v", m)
+		}
+		if _, err := time.Parse(time.RFC3339, m.CreatedAt); err != nil {
+			t.Errorf("created_at %q is not RFC 3339", m.CreatedAt)
+		}
+	}
+	want := []string{"claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"}
+	if len(ids) < len(want) || strings.Join(ids[:len(want)], ",") != strings.Join(want, ",") {
+		t.Errorf("ids = %v", ids)
+	}
+	if len(ids) != 13 || l.HasMore {
+		t.Errorf("expected 13 unique models without more pages, got %d (has_more %v)", len(ids), l.HasMore)
+	}
+	opus := l.Data[0]
+	if opus.DisplayName != "Opus 5.5" || strings.Join(opus.Aliases, ",") != "default,opus" || len(opus.SupportedEffortLevels) == 0 {
+		t.Errorf("opus entry = %+v", opus)
+	}
+	for _, m := range l.Data {
+		if m.ID == "claude-haiku-4-5-20251001" && m.CreatedAt != "2025-10-01T00:00:00Z" {
+			t.Errorf("dated id created_at = %q", m.CreatedAt)
+		}
+	}
+	if *l.FirstID != "claude-opus-5-5" || *l.LastID != ids[len(ids)-1] {
+		t.Errorf("first/last = %v/%v", *l.FirstID, *l.LastID)
+	}
+
+	// Cached: a second request does not start the CLI again.
+	decodeModels(t, f.get("/v1/models"))
+	if n := len(f.calls()); n != 1 {
+		t.Errorf("CLI started %d times, want 1 (cache)", n)
+	}
+	if args := f.calls()[0]; strings.Contains(args, "--model") || !strings.Contains(args, "--safe-mode") {
+		t.Errorf("args = %s", args)
+	}
+	if !strings.Contains(string(mustRead(t, f.stdin)), `"subtype":"initialize"`) {
+		t.Errorf("initialize request not sent")
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestModels_Pagination(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	p1 := decodeModels(t, f.get("/v1/models?limit=5"))
+	if len(p1.Data) != 5 || !p1.HasMore {
+		t.Fatalf("page 1 = %d items, has_more %v", len(p1.Data), p1.HasMore)
+	}
+	p2 := decodeModels(t, f.get("/v1/models?limit=5&after_id="+*p1.LastID))
+	if p2.Data[0].ID == p1.Data[4].ID || !p2.HasMore {
+		t.Errorf("page 2 = %+v", p2)
+	}
+	back := decodeModels(t, f.get("/v1/models?limit=5&before_id="+*p2.FirstID))
+	if *back.FirstID != *p1.FirstID || back.HasMore {
+		t.Errorf("before_id page = %+v", back)
+	}
+	for _, q := range []string{"limit=0", "limit=abc", "after_id=nope", "after_id=a&before_id=b"} {
+		if resp := f.get("/v1/models?" + q); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d", q, resp.StatusCode)
+		}
+	}
+}
+
+func TestModels_GetByIDOrAlias(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	for path, want := range map[string]string{
+		"/v1/models/claude-fable-5-2": "claude-fable-5-2",
+		"/v1/models/haiku":            "claude-haiku-5-5",
+		"/v1/models/default":          "claude-opus-5-5",
+		"/models/sonnet":              "claude-sonnet-5-5",
+	} {
+		var m ModelInfo
+		resp := f.get(path)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", path, resp.StatusCode)
+		}
+		json.NewDecoder(resp.Body).Decode(&m)
+		if m.ID != want {
+			t.Errorf("%s -> %q, want %q", path, m.ID, want)
+		}
+	}
+	resp := f.get("/v1/models/claude-nope")
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusNotFound || e.Error.Type != "not_found_error" {
+		t.Errorf("unknown model: %d %+v", resp.StatusCode, e)
+	}
+}
+
+func TestModels_AuthAndErrors(t *testing.T) {
+	f := newFakeCLI(t, "models_error.jsonl", func(c *Config) { c.APIKey = "secret" })
+	if resp := f.get("/v1/models"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("no key: status = %d", resp.StatusCode)
+	}
+	resp := f.get("/v1/models", "x-api-key", "secret")
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(e.Error.Message, "not logged in") {
+		t.Errorf("CLI error: %d %+v", resp.StatusCode, e)
+	}
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/models", nil)
+	req.Header.Set("x-api-key", "secret")
+	if r, _ := http.DefaultClient.Do(req); r.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST status = %d", r.StatusCode)
 	}
 }

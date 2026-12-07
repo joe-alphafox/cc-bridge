@@ -269,7 +269,7 @@ Anthropic API
 | `--host` | `127.0.0.1` | Bind address (non-loopback requires `--api-key`) |
 | `--api-key` | none | Require this key in `x-api-key` or `Authorization: Bearer` |
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
-| `--max-concurrency` | `4` | Maximum concurrent Claude CLI processes |
+| `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
 
 ### Environment Variables
 
@@ -281,8 +281,10 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_HOST` | `127.0.0.1` | Bind address |
 | `CC_BRIDGE_API_KEY` | none | Same as `--api-key` |
 | `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
-| `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
+| `CC_BRIDGE_MAX_CONCURRENCY` | `8` | Same as `--max-concurrency` |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` (exact model IDs, alias fallback) or `alias` |
+| `CC_BRIDGE_TOOL_MODE` | `native` | `native` (client tools as real tools) or `emulate` (prompt-based tool emulation for every request) |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | Cache lifetime of the `/v1/models` list |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -298,12 +300,17 @@ cc-bridge/
 │   ├── handler.go         # Request handlers
 │   ├── types.go           # Type definitions
 │   ├── cli.go             # CLI flags, model/effort mapping, process handling
-│   ├── content.go         # API messages → one stream-json user turn
+│   ├── session.go         # API messages → resumed Claude Code session (native mode)
+│   ├── mcp.go             # Client tools served to the CLI as an in-process MCP server
+│   ├── websearch.go       # Web search server tool via the CLI's WebSearch
+│   ├── selfcheck.go       # Startup check of the CLI
+│   ├── content.go         # Legacy mode: API messages → one stream-json user turn
 │   ├── relay.go           # CLI stream events → API events / responses
-│   ├── streaming.go       # SSE output and tool-call stream gating
-│   ├── tools.go           # Tool use emulation
+│   ├── streaming.go       # SSE output and (legacy) tool-call stream gating
+│   ├── tools.go           # Legacy tool use emulation
 │   ├── testdata/          # Fake CLI + captured CLI output for unit tests
 │   └── *_test.go          # Tests
+├── deploy/cc-bridge.service  # systemd user service (make install-service)
 ├── app/macos/             # macOS menu bar app (Swift)
 │   ├── Sources/           # Swift source files
 │   ├── Package.swift      # Swift package manifest
@@ -352,12 +359,14 @@ make test-integration
 | System prompts | ✅ | Replaces Claude Code's own prompt (`--system-prompt`); string or text-block array |
 | Vision (images) | ✅ | Base64 and URL, sent to the CLI as native image blocks |
 | Documents (PDF) | ✅ | Base64 and URL, sent as native document blocks |
-| Tool use | ✅ | Full cycle: definitions → tool_use → tool_result (emulated, never executed locally) |
-| Tool choice | ✅ | `auto`, `any`, `tool`, `none` with JSON schema enforcement |
+| Tool use | ✅ | Full cycle: definitions → tool_use → tool_result (native tool calls, never executed on the bridge) |
+| Tool choice | ✅ | `auto`, `none`; `any` / `tool` via emulation with JSON schema enforcement |
+| Web search (`web_search_*`) | ✅ | Run by the CLI's WebSearch; returns `server_tool_use` + `web_search_tool_result` + text |
 | Structured output | ✅ | `output_config.format` / `output_format` via `--json-schema` |
 | Extended thinking | ✅ | Real thinking blocks (text is omitted by the CLI); effort via `--effort` |
 | `max_tokens` | ✅ | Enforced, returns `stop_reason: "max_tokens"` |
 | All models | ✅ | Exact model IDs passed through, alias fallback for retired IDs |
+| Models API | ✅ | `GET /v1/models` and `/v1/models/{id}`: the models your login can pick, from the CLI |
 
 ### CLI Limitation: Sampling Parameters
 
@@ -376,10 +385,10 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| `bash_20250124` | ✅ Emulated | Returned to the client as `tool_use`; never run on the bridge |
-| `text_editor_20250124` / `_20250728` | ✅ Emulated | Returned to the client as `tool_use`; never run on the bridge |
+| `bash_20250124` | ✅ | Offered with its standard schema, returned to the client as `tool_use`; never run on the bridge |
+| `text_editor_20250124` / `_20250728` | ✅ | Offered with its standard schema, returned to the client as `tool_use`; never run on the bridge |
 | Computer use (mouse/keyboard) | ❌ | Requires `anthropic-beta` header |
-| Prompt caching | ❌ | Requires `anthropic-beta` header |
+| Prompt caching | ⚠️ Automatic | `cache_control` is ignored, but the CLI caches the system prompt, tools and earlier turns (1 h) |
 | Batch API | ❌ | Different endpoint (`/v1/messages/batches`) |
 
 ### Not Available (Requires Direct API)
@@ -397,15 +406,16 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 | Flag | Purpose |
 |------|---------|
-| `--input-format stream-json` | Whole request (text, images, PDFs) sent as one native user turn on stdin |
+| `--resume <session file>` | The conversation is a temporary Claude Code session: native multi-turn history, prompt cache reuse across turns |
+| `--input-format stream-json` | Control messages (and, in legacy mode, the request) on stdin |
 | `--output-format stream-json --include-partial-messages` | Raw API stream events, relayed as they arrive |
 | `--system-prompt` | Your system prompt replaces Claude Code's own |
-| `--tools ""` | No built-in tools: nothing can run on the bridge machine |
-| `--safe-mode --setting-sources "" --strict-mcp-config --disable-slash-commands` | Your CLAUDE.md, hooks, plugins, skills and MCP servers stay out of requests |
-| `--permission-mode dontAsk` | Anything that would need permission is denied |
+| `--tools ""` + `--mcp-config` (SDK server) | No built-in tools; your tools are served by the bridge itself and never run on the bridge machine |
+| `--setting-sources "" --strict-mcp-config --disable-slash-commands` (+ `--safe-mode` without tools) | Your CLAUDE.md, hooks, plugins, skills and MCP servers stay out of requests |
+| `--permission-mode dontAsk`, or `--permission-prompt-tool stdio` with tools | Nothing is ever allowed to run; tool calls go back to the client |
 | `--no-session-persistence` | Ephemeral sessions, no disk I/O |
 
-The CLI runs in an empty temporary directory, is stopped as soon as the response is complete (or the client disconnects), and at most `--max-concurrency` CLI processes run at once.
+The CLI runs in an empty temporary directory, is stopped as soon as the model's message is complete (or the client disconnects), and at most `--max-concurrency` CLI processes run at once.
 
 ---
 
@@ -466,9 +476,9 @@ The CLI does not expose the thinking text, so `thinking` is empty; the model dec
 
 ---
 
-## Tool Use (Emulated)
+## Tool Use
 
-CC-Bridge emulates Anthropic's tool use protocol through prompt engineering. Your client code works exactly as it would with the real API:
+Your client code works exactly as it would with the real API:
 
 ```python
 # This works with CC-Bridge!
@@ -491,12 +501,9 @@ message = client.messages.create(
 # Exactly like the real API!
 ```
 
-**How it works:** CC-Bridge injects tool schemas into the system prompt and instructs Claude to output tool calls in the native Anthropic JSON format. The response is parsed and returned as proper `tool_use` content blocks.
+**How it works:** the bridge serves your tools to the CLI through an in-process MCP server, with their original names and schemas, so Claude calls them natively (parallel calls included). When Claude calls one, the bridge stops the CLI and returns the `tool_use` blocks; the call is never executed on the bridge machine. The conversation is passed as a resumed Claude Code session, so tool calls and results keep their real structure and earlier turns come from the prompt cache. Forced `tool_choice` (`any` / `tool`) and assistant prefill fall back to prompt-based emulation.
 
-**Trade-offs:**
-- ~150 extra tokens for tool instructions
-- Each tool round-trip requires a CLI invocation
-- Works reliably because Claude is trained on this format
+This also makes CC-Bridge usable as the API behind Claude Code on another machine (`ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`), including ToolSearch-loaded tools and WebSearch.
 
 ---
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+### Native tool calls and multi-turn
+- Client tools are real tools: the bridge serves them to the CLI as an in-process (SDK) MCP server with their original names, so Claude calls them natively (parallel calls, text before calls). Calls are returned as `tool_use` and never executed on the bridge: the CLI's permission request is never granted, so no extra API call is made either.
+- Conversations are passed as a resumed Claude Code session file instead of a text transcript: tool calls and results keep their structure, and the prompt cache now reuses earlier turns (only the newest turn is processed again).
+- Prompt-based tool emulation remains for forced `tool_choice` and assistant prefill, or for everything with `CC_BRIDGE_TOOL_MODE=emulate`.
+- Claude Code's `ToolSearch` works (offered to the CLI as `ToolSearch_`, which it would otherwise drop); `DeferredToolPlaceholder` is skipped.
+
+### Web search
+- Requests with the `web_search_*` server tool are answered through the CLI's WebSearch tool, returning `server_tool_use`, `web_search_tool_result` and text blocks. Claude Code's WebSearch now works through the bridge.
+
+### Operations
+- `make install-service` installs a systemd user service (`deploy/cc-bridge.service`, settings in `~/.config/cc-bridge/env`) that restarts on failure.
+- Startup self-check: CLI version, required flags and login are checked and logged (`Self-check OK` / `SELF-CHECK FAILED`).
+- Default `--max-concurrency` raised from 4 to 8 (Claude Code sends parallel requests).
+- The CLI is killed as soon as the model's message ends, before it can send background requests (post-turn summaries).
+- The relay notice moved to the system prompt, and the last user message notes that the CLI's environment section describes the bridge host.
+
 ## 0.2.0
 
 Reworked for current Claude Code CLI releases.
@@ -27,7 +45,11 @@ Reworked for current Claude Code CLI releases.
 - `max_tokens` is enforced and yields `stop_reason: "max_tokens"`.
 - `thinking` / `output_config.effort` map to `--effort`; real thinking blocks are returned when requested (simulated `<thinking>` prompting removed).
 - `output_config.format` supported alongside `output_format`; structured output waits for the CLI's validation.
+- New `GET /v1/models` and `GET /v1/models/{id}` (Models API format, paginated): the models the logged-in account can pick, read from the CLI without a model call, cached for `CC_BRIDGE_MODELS_TTL` (10m). `default` is accepted as a model alias.
 - Native calls to client tools are passed through as `tool_use`; tool-enabled streams send plain-text replies live.
+- Works as the API backend of Claude Code: replies with a message followed by tool calls (one or several) become `text` + `tool_use` blocks, also when streaming; `system`-role messages inside `messages` are merged into the system prompt instead of failing with 400.
+- Every turn tells the model that environment details injected by the bridge's CLI (working directory, platform, account email) belong to the bridge host, so it uses the client's environment instead.
+- `/models` and `/models/{id}` also work without the `/v1` prefix. Error responses are logged.
 - Usage includes `cache_creation_input_tokens` and `cache_read_input_tokens`; `stop_reason` reflects the real value.
 - Unit tests use a fake CLI that replays captured CLI output; integration tests cover text, streaming, images/PDF, structured output, tools, max_tokens, model fallback and thinking.
 

@@ -125,7 +125,7 @@ You should see:
 | `--host` | `127.0.0.1` | Bind address |
 | `--api-key` | none | Require this key in `x-api-key` or `Authorization: Bearer` |
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without `--api-key` |
-| `--max-concurrency` | `4` | Maximum number of Claude CLI processes at once; extra requests wait |
+| `--max-concurrency` | `8` | Maximum number of Claude CLI processes at once; extra requests wait |
 
 ### Environment Variables
 
@@ -137,8 +137,9 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_HOST` | `127.0.0.1` | Bind address |
 | `CC_BRIDGE_API_KEY` | none | Same as `--api-key` |
 | `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
-| `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
+| `CC_BRIDGE_MAX_CONCURRENCY` | `8` | Same as `--max-concurrency` |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` sends the exact model ID to the CLI; `alias` maps it to `fable`/`opus`/`sonnet`/`haiku` |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | How long the `/v1/models` list is cached |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -251,6 +252,12 @@ curl -N http://localhost:8321/v1/messages \
 
 Any model your Claude Code login can use works. The exact model ID you send (for example `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) is passed to the CLI as-is, and the response reports the model that actually answered. You can also send the CLI aliases `fable`, `opus`, `sonnet` and `haiku`.
 
+To see which models are available, call `GET /v1/models` (works with `client.models.list()` in the SDKs). The list comes from the Claude Code CLI's own model picker for your login, so it shows exactly what you can select; listing makes no model call and uses no quota. Besides the standard fields (`id`, `display_name`, `created_at`), each entry has `description`, `aliases` and `supported_effort_levels`. The CLI does not report release dates, so `created_at` is taken from dated IDs (e.g. `…-20251001`) and is `1970-01-01T00:00:00Z` otherwise.
+
+```bash
+curl http://localhost:8321/v1/models -H "x-api-key: $KEY"
+```
+
 If the CLI does not know an ID (for example a retired model such as `claude-3-5-haiku-20241022`), CC-Bridge retries once with the alias of the same family. Names that are not Claude model IDs (e.g. `gpt-4o`) are mapped to `sonnet`. Set `CC_BRIDGE_MODEL_MODE=alias` to always map to family aliases, as older versions did.
 
 ### Request Parameters
@@ -360,6 +367,9 @@ message = client.messages.create(
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
+| `/v1/models` | GET | List the models your Claude Code login can use (`limit`, `after_id`, `before_id`) |
+| `/v1/models/{model_id}` | GET | Get one model by ID or alias (e.g. `opus`, `haiku`) |
+| `/models`, `/models/{model_id}` | GET | Same as above, without the `/v1` prefix |
 | `/health` | GET | Health check |
 
 ### Tool Use Support
@@ -407,11 +417,31 @@ const result = await client.messages.create({
 });
 ```
 
-**How it works:** CC-Bridge injects your tool schemas into the system prompt and instructs Claude to output tool calls in Anthropic's native JSON format. If Claude calls one of your tools natively instead, that call is passed through as a `tool_use` block too. Tools are never executed on the bridge machine: the CLI runs with no built-in tools at all, and Anthropic-defined tools such as `bash_20250124` or `text_editor_20250728` are emulated like any other client tool.
+**How it works:** your tools are given to Claude as real tools. The bridge serves them to the CLI through an in-process MCP server with their original names and schemas, so Claude calls them natively: parallel calls, a message before the calls, and tool results with images all work as with the API. When Claude calls one of your tools, the bridge stops the CLI and returns the `tool_use` blocks (with `stop_reason: "tool_use"`). Tools are never executed on the bridge machine: the CLI has no built-in tools, its permission request for the call is never granted, and the MCP server cannot run anything. Anthropic-defined tools such as `bash_20250124` or `text_editor_20250728` are offered with their standard schema.
 
-When streaming, a plain-text reply is streamed as it is generated; a reply that turns out to be a tool call is collected and sent as `tool_use` blocks.
+Each request is sent to the CLI as a resumed conversation (a temporary Claude Code session file), so the model sees the real message structure, and the API's prompt cache reuses the previous turns: in a long agent session only the newest turn is processed again.
 
-**Note:** Each tool call round-trip requires a separate CLI invocation (a second or two of overhead).
+Two cases use the older emulation (tool definitions in the system prompt, JSON replies converted to `tool_use`): `tool_choice` `any` / `tool` (enforced with a JSON schema), and requests whose last message is an assistant prefill. Set `CC_BRIDGE_TOOL_MODE=emulate` to use emulation for all tool requests.
+
+#### Web search
+
+Requests with the web search server tool (`web_search_20250305` and later) are answered by letting the CLI search with its own WebSearch tool, which only talks to the API. The response has the usual `server_tool_use`, `web_search_tool_result` (title and URL of each result) and `text` blocks. `allowed_domains` / `blocked_domains` are passed on to the model; `max_uses`, `user_location` and citations are not supported. This is what Claude Code's WebSearch tool uses; WebFetch works without it (Claude Code fetches pages itself).
+
+#### Using CC-Bridge as the backend of Claude Code
+
+Claude Code on another machine can use CC-Bridge as its API:
+
+```bash
+export ANTHROPIC_BASE_URL=http://<bridge-host>:8321
+export ANTHROPIC_AUTH_TOKEN=<bridge api key>
+claude
+```
+
+Claude Code's tools (Bash, Read, Edit, Write, ...) run on the client machine, as with the real API, and deferred tools load through ToolSearch as usual. `system`-role messages that Claude Code sends inside `messages` are merged into the system prompt.
+
+The Claude CLI on the bridge machine adds a few details about its own environment to every request (working directory, scratchpad, platform, and the bridge account's email address). CC-Bridge cannot remove them, so it tells the model that these describe the bridge host and must not be used or revealed; the client's own environment (from Claude Code's system prompt) applies. Treat the bridge account's email as visible to the model.
+
+**Note:** Each request starts a CLI process (a second or two of overhead).
 
 ---
 
@@ -471,33 +501,29 @@ This will log:
 
 ### systemd (Linux)
 
-Create `/etc/systemd/system/cc-bridge.service`:
-
-```ini
-[Unit]
-Description=CC-Bridge Anthropic API Bridge
-After=network.target
-
-[Service]
-Type=simple
-User=youruser
-WorkingDirectory=/path/to/cc-bridge
-ExecStart=/path/to/cc-bridge/build/ccbridge
-Restart=always
-RestartSec=5
-Environment=CC_BRIDGE_PORT=8321
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Then:
+`make install-service` installs CC-Bridge as a systemd **user** service, so it runs as your user (whose Claude Code login it uses), starts again if it crashes, and survives reboots:
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable cc-bridge
-sudo systemctl start cc-bridge
+make install-service
 ```
+
+It installs the binary to `~/.local/bin/ccbridge` and the unit `deploy/cc-bridge.service` to `~/.config/systemd/user/`. Settings live in `~/.config/cc-bridge/env`, which is created on first install with a random API key:
+
+```bash
+CC_BRIDGE_HOST=127.0.0.1      # 0.0.0.0 to accept connections from your network
+CC_BRIDGE_PORT=8321
+CC_BRIDGE_API_KEY=...
+```
+
+After editing it, run `systemctl --user restart cc-bridge`. Logs: `journalctl --user -u cc-bridge -f`. At startup the bridge checks that the Claude CLI is installed, supports the flags it needs and is logged in, and logs `Self-check OK` or `SELF-CHECK FAILED` with the reason; check this after a Claude Code update.
+
+User services normally run only while you are logged in. To start the bridge at boot:
+
+```bash
+loginctl enable-linger $USER
+```
+
+To update, pull and run `make install-service` again.
 
 ### launchd (macOS)
 

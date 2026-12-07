@@ -309,3 +309,60 @@ func tinyPDF(text string) []byte {
 	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
 	return out.Bytes()
 }
+
+func TestIntegration_Models(t *testing.T) {
+	srv := newRealServer(t)
+	resp, err := http.Get(srv.URL + "/v1/models?limit=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Data []ModelInfo `json:"data"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&list) != nil || len(list.Data) == 0 {
+		t.Fatalf("status %d, models %v", resp.StatusCode, list.Data)
+	}
+	for _, m := range list.Data {
+		t.Logf("%-28s %-12s aliases=%v", m.ID, m.DisplayName, m.Aliases)
+	}
+	if _, ok := findModel(list.Data, "haiku"); !ok {
+		t.Error("haiku alias not listed")
+	}
+}
+
+func TestIntegration_WebSearch(t *testing.T) {
+	srv := newRealServer(t)
+	msg := decodeMessage(t, postJSON(t, srv, map[string]interface{}{
+		"model": testModel(), "max_tokens": 2000,
+		"messages": userMsg("Perform a web search for the query: Go 1.25 release notes"),
+		"tools":    []interface{}{map[string]interface{}{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}},
+	}))
+	var sawResult bool
+	for _, b := range msg.Content {
+		if b.Type == "web_search_tool_result" {
+			sawResult = true
+		}
+	}
+	if !sawResult || msg.Content[len(msg.Content)-1].Type != "text" || msg.StopReason != "end_turn" {
+		t.Errorf("response = %+v", msg)
+	}
+}
+
+func TestIntegration_ParallelNativeTools(t *testing.T) {
+	srv := newRealServer(t)
+	msg := decodeMessage(t, postJSON(t, srv, map[string]interface{}{
+		"model": testModel(), "max_tokens": 1000,
+		"messages": userMsg("Get the weather in Tokyo and in Paris. Call the tool for both cities at once."),
+		"tools":    []interface{}{weatherTool},
+	}))
+	calls := 0
+	for _, b := range msg.Content {
+		if b.Type == "tool_use" && b.Name == "get_weather" {
+			calls++
+		}
+	}
+	if msg.StopReason != "tool_use" || calls < 2 {
+		t.Errorf("want two parallel calls, got %+v", msg)
+	}
+}

@@ -21,16 +21,17 @@ curl http://localhost:8321/v1/messages \
 ## Architecture
 
 ```
-Client (Anthropic SDK)
+Client (Anthropic SDK, Claude Code)
   ↓ POST /v1/messages
-handler.go    validate → build stdin turn → pick model/effort/schema → run CLI
-  ↓ one JSON line on stdin (--input-format stream-json)
-claude -p     isolated, no tools, stream-json output with partial messages
+handler.go    validate → pick mode (native / legacy / web search) → run CLI
+  ↓ native: session file + --resume; client tools via SDK MCP (control requests on stdin/stdout)
+  ↓ legacy: one stream-json user turn on stdin (transcript + emulated tools)
+claude -p     isolated, stream-json output with partial messages
   ↓ stream_event lines (raw Messages API events), assistant/user/result lines
 relay.go      filter + renumber blocks → eventSink (SSE live, or collector)
 ```
 
-One request = one CLI process = one assistant message. The bridge stops the CLI as soon as the first API call's message ends (the CLI would otherwise auto-continue after `max_tokens`, or take extra turns).
+One request = one CLI process = one assistant message. The bridge stops (SIGKILL) the CLI as soon as the model's message ends: at `message_delta` with a final stop reason, or at `message_stop` after a client tool call. Otherwise the CLI would auto-continue after `max_tokens`, take extra turns, or send background requests (post-turn summaries).
 
 ### Files
 
@@ -39,19 +40,30 @@ One request = one CLI process = one assistant message. The bridge stops the CLI 
 | `src/main.go` | Flags/env, bind-address safety check, server setup |
 | `src/handler.go` | `/v1/messages`, auth, concurrency limit, `run`/`runOnce` driver loop |
 | `src/cli.go` | CLI arguments, model and effort resolution, process lifecycle, error mapping |
-| `src/content.go` | API messages → content blocks of a single user turn (multi-turn becomes a transcript; images/PDFs stay native blocks) |
+| `src/session.go` | Native mode: API messages → Claude Code session file (resumed with `--resume`) |
+| `src/mcp.go` | Client tools as an SDK MCP server (answers the CLI's `control_request`s); tool renames |
+| `src/websearch.go` | Web search server tool via the CLI's own WebSearch tool |
+| `src/selfcheck.go` | Startup check: CLI version, required flags, login |
+| `src/content.go` | Legacy mode: messages → one user turn (transcript); relay notice; system messages |
 | `src/relay.go` | Relays upstream stream events; `collector` builds a full response; `emitFullMessage` replays one as SSE |
-| `src/streaming.go` | `sseSink` (lazy headers, so pre-output errors are normal HTTP errors) and `toolGate` |
-| `src/tools.go` | Tool-use emulation prompt, tool-call parsing, IDs |
+| `src/streaming.go` | `sseSink` (lazy headers, so pre-output errors are normal HTTP errors) and `toolStreamer` (legacy) |
+| `src/tools.go` | Legacy tool-use emulation prompt, tool-call parsing, IDs |
+| `src/models.go` | `/v1/models` from the CLI's `initialize` control response (cached, paginated) |
 | `src/types.go` | Request/response types |
 
 ### Key behaviours
 
-- **CLI flags** (`buildCLIArgs`): `--input-format stream-json --output-format stream-json --verbose --include-partial-messages --system-prompt <client system> --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --safe-mode --no-session-persistence --permission-mode dontAsk`, plus `--effort` and `--json-schema` when needed. `max_tokens` is passed as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. The process runs in an empty temp dir. Never add `--dangerously-skip-permissions` or real tools: client tools must never run on the bridge machine. Do not use `--bare`: it ignores OAuth logins.
+- **CLI flags** (`buildCLIArgs`): `--input-format stream-json --output-format stream-json --verbose --include-partial-messages --system-prompt <client system + relay notice> --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence`, plus `--effort` and `--json-schema` when needed. Without client tools: `--safe-mode --permission-mode dontAsk`. With client tools: `--mcp-config` (SDK server `client`) `--permission-mode default --permission-prompt-tool stdio` (safe mode would disable MCP; `can_use_tool` requests are never answered, so nothing runs and no extra API call starts). `max_tokens` is passed as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. The process runs in an empty temp dir. Never add `--dangerously-skip-permissions`, never answer `can_use_tool`, never give the CLI real built-in tools other than WebSearch: client tools must never run on the bridge machine. Do not use `--bare` (ignores OAuth logins).
+- **Native mode** (default, `session.go`): the messages are written as a Claude Code session file (`<uuid>.jsonl` in `SessionDir`) and the CLI runs with `--resume <file>` and `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, which answers the last user message without a stdin prompt (after tool results the CLI adds "Continue from where you left off."). Thinking blocks are dropped; tool blocks stay native when the run has client tools, else become text. The final user message gets a host note (the CLI appends its own environment section right after it). Do not set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: it also removes the cache breakpoint the CLI puts on the last assistant message of a resumed conversation.
+- **Client tools** (`mcp.go`): `CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1` keeps the original names; `ENABLE_TOOL_SEARCH=false` and `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` keep them all, in full. The CLI drops a tool named `ToolSearch`, so it is offered as `ToolSearch_` (`renamedTools`) and mapped back. `DeferredToolPlaceholder` and server tools are skipped.
+- **Legacy mode** (assistant prefill, `tool_choice` any/tool, or `CC_BRIDGE_TOOL_MODE=emulate`): one stream-json user turn (multi-turn becomes a transcript) and prompt-based tool emulation.
+- **Web search** (`websearch.go`): a request whose only tool is `web_search_*` runs with `--tools WebSearch --allowedTools WebSearch`; the CLI's `tool_use_result` (query, titles, URLs) becomes `server_tool_use` + `web_search_tool_result` blocks.
 - **Models** (`resolveModel`): exact `claude-*` IDs pass through; on a 404 `not_found_error` before any output, retry once with the family alias (`fable`/`opus`/`sonnet`/`haiku`). `CC_BRIDGE_MODEL_MODE=alias` restores old alias-only mapping.
 - **Thinking**: `thinking.budget_tokens` / `output_config.effort` → `--effort`. Thinking blocks are forwarded only if the client enabled thinking. The CLI omits thinking text (empty `thinking`, real `signature`).
 - **Structured output** (`schemaMode`): the CLI implements `--json-schema` with an internal `StructuredOutput` tool. The relay turns that tool call into a text block, buffers per attempt, and commits once the CLI's `tool_result` says it was accepted. If the model answers in plain text first, the CLI re-prompts it; the bridge waits.
-- **Tool emulation**: tool definitions go into the system prompt; the model replies with `{"type":"tool_use",...}` JSON, converted to `tool_use` blocks (`applyToolEmulation`). `tool_choice` `any`/`tool` add a JSON schema. If the model calls a client tool natively, the relay forwards it as `tool_use` and stops the CLI. When streaming, `toolGate` streams plain-text replies live and buffers replies that start like JSON.
+- **Tool emulation** (legacy): tool definitions go into the system prompt; the model replies with `{"type":"tool_use",...}` JSON, converted to `tool_use` blocks (`applyToolEmulation`). `tool_choice` `any`/`tool` add a JSON schema. If the model calls a client tool natively, the relay forwards it as `tool_use` and stops the CLI. Replies may be `text + tool call JSON` (one call per line): `extractToolCalls` splits them into text and `tool_use` blocks. When streaming, `toolStreamer` streams text live, holds back anything that could start a tool call (`{`, `[`, backtick) until it is clear, and captures the rest of the block once a `"type":"tool_use"` marker appears.
+- **Claude Code clients**: `system`-role messages inside `messages` are merged into the system prompt (`splitSystemMessages`). The CLI always injects its own environment (cwd, scratchpad, platform, account email) even with `--system-prompt`; `relayNotice` (end of the system prompt) and the host note (end of the last user message) tell the model these describe the bridge host.
+- **Models API**: `GET /v1/models[/{id}]` sends the SDK `initialize` control request (`{"type":"control_request","request":{"subtype":"initialize"}}`) to the CLI and maps `response.models` (one entry per `resolvedModel`, picker values become `aliases`). No model call is made. The response also contains account details; never expose them.
 - **Security**: default bind `127.0.0.1`; non-loopback requires `--api-key` unless `--allow-unauthenticated`. Request bodies are capped at 100 MB. At most `--max-concurrency` CLI processes run; the CLI is tied to the request context and is terminated when the client disconnects.
 
 ## Testing
@@ -78,8 +90,10 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 | `--host` / `CC_BRIDGE_HOST` | `127.0.0.1` | Bind address |
 | `--api-key` / `CC_BRIDGE_API_KEY` | none | Required `x-api-key` / Bearer token |
 | `--allow-unauthenticated` / `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Allow non-loopback bind without a key |
-| `--max-concurrency` / `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Concurrent CLI processes |
+| `--max-concurrency` / `CC_BRIDGE_MAX_CONCURRENCY` | `8` | Concurrent CLI processes |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` or `alias` |
+| `CC_BRIDGE_TOOL_MODE` | `native` | `native` or `emulate` (prompt-based tools for every request) |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | `/v1/models` cache lifetime |
 | `CC_BRIDGE_DEBUG` | `false` | Debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | CLI path |
 | `CLAUDE_CLI_TIMEOUT` | none | Per-request CLI timeout (e.g. `10m`) |
@@ -87,5 +101,5 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 ## Known Limitations
 
 1. `temperature`, `top_p`, `top_k`, `stop_sequences` are accepted but ignored (no CLI flags).
-2. Tool use is emulated through prompting; earlier thinking blocks in the history are not replayed.
+2. Earlier thinking blocks in the history are not replayed. Forced `tool_choice` and prefill use prompt-based emulation.
 3. Every request starts a new CLI process (about a second of overhead).

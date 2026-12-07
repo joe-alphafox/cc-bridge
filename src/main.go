@@ -19,7 +19,7 @@ func main() {
 	hostFlag := flag.String("host", "", "Bind address (default: 127.0.0.1, env CC_BRIDGE_HOST)")
 	apiKeyFlag := flag.String("api-key", "", "Require this key in x-api-key or Authorization: Bearer (env CC_BRIDGE_API_KEY)")
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
-	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 4, env CC_BRIDGE_MAX_CONCURRENCY)")
+	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -38,7 +38,7 @@ func main() {
 		maxConc, _ = strconv.Atoi(os.Getenv("CC_BRIDGE_MAX_CONCURRENCY"))
 	}
 	if maxConc <= 0 {
-		maxConc = 4
+		maxConc = 8 // Claude Code sends parallel requests (subagents, side queries)
 	}
 
 	if apiKey == "" && !isLoopbackHost(host) {
@@ -54,6 +54,11 @@ func main() {
 		log.Fatalf("Cannot create working directory: %v", err)
 	}
 	defer os.RemoveAll(workDir)
+	sessionDir, err := os.MkdirTemp("", "ccbridge-sessions-*")
+	if err != nil {
+		log.Fatalf("Cannot create session directory: %v", err)
+	}
+	defer os.RemoveAll(sessionDir)
 
 	srv := newServer(Config{
 		CLIPath:        getEnvOrDefault("CLAUDE_CLI_PATH", "claude"),
@@ -62,7 +67,18 @@ func main() {
 		MaxConcurrency: maxConc,
 		APIKey:         apiKey,
 		ModelMode:      getEnvOrDefault("CC_BRIDGE_MODEL_MODE", "passthrough"),
+		ModelsTTL:      getEnvDuration("CC_BRIDGE_MODELS_TTL", 10*time.Minute),
+		SessionDir:     sessionDir,
+		ToolMode:       getEnvOrDefault("CC_BRIDGE_TOOL_MODE", "native"),
 	})
+
+	go func() {
+		if summary, err := srv.selfCheck(context.Background()); err != nil {
+			log.Printf("SELF-CHECK FAILED: %v", err)
+		} else {
+			log.Printf("Self-check OK: %s", summary)
+		}
+	}()
 
 	addr := net.JoinHostPort(host, port)
 	server := &http.Server{
@@ -96,6 +112,7 @@ func main() {
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		os.RemoveAll(workDir)
+		os.RemoveAll(sessionDir)
 		log.Fatalf("Server error: %v", err)
 	}
 

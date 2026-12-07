@@ -1,0 +1,11 @@
+{"type":"system","subtype":"init","tools":["WebSearch"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_ws1","model":"claude-sonnet-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":1}}}}
+{"type":"assistant","message":{"id":"msg_ws1","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_01WS","name":"WebSearch","input":{"query":"Go 1.25 release date"}}]}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}}
+{"type":"stream_event","event":{"type":"message_stop"}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01WS","type":"tool_result","content":"Web search results for query: \"Go 1.25 release date\"\n\nLinks: []"}]},"tool_use_result":{"query":"Go 1.25 release date","results":[{"tool_use_id":"srvtoolu_01ABC","content":[{"title":"Go 1.25 Release Notes","url":"https://go.dev/doc/go1.25"},{"title":"Go blog","url":"https://go.dev/blog/go1.25"}]},"Some commentary."],"durationSeconds":3.2}}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_ws2","model":"claude-sonnet-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":50,"output_tokens":1}}}}
+{"type":"assistant","message":{"id":"msg_ws2","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"text","text":"Go 1.25 was released on August 12, 2025."}]}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}}
+{"type":"stream_event","event":{"type":"message_stop"}}
+{"type":"result","subtype":"success","is_error":false,"result":"WRONG - the run should have ended at message_delta","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}

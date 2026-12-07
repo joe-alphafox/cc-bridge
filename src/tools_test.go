@@ -37,7 +37,7 @@ func TestGenerateToolSystemPrompt(t *testing.T) {
 				"get_weather",
 				"Get weather for a location",
 				`{"type":"tool_use","name":"<TOOL_NAME>","input":{<PARAMETERS>}}`,
-				"output ONLY the JSON object",
+				"Stop immediately after the last JSON object",
 			},
 		},
 		{

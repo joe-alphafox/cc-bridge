@@ -1,0 +1,296 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Native mode: the conversation is written as a Claude Code session file and
+// the CLI is started with --resume <file>. With
+// CLAUDE_CODE_RESUME_INTERRUPTED_TURN the CLI answers the file's last user
+// message right away, so no prompt is sent on stdin. The model sees the real
+// message structure (tool_use / tool_result blocks included), and the API's
+// prompt cache matches earlier turns, because every request repeats the same
+// message prefix.
+
+// newUUID returns a random version 4 UUID.
+func newUUID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+type sessionMessage struct {
+	role    string
+	content []map[string]interface{}
+}
+
+// canUseSession reports whether messages can be answered natively: the CLI
+// can only answer a final user message (no assistant prefill).
+func canUseSession(messages []Message) bool {
+	return len(messages) > 0 && messages[len(messages)-1].Role == "user"
+}
+
+// sessionMessages converts API messages into the session's message list.
+// With nativeTools, tool_use / tool_result blocks are kept as such; without
+// (no tools are defined for this run), they are rendered as text.
+func sessionMessages(messages []Message, nativeTools bool) ([]sessionMessage, error) {
+	var out []sessionMessage
+	for i, m := range messages {
+		if m.Role != "user" && m.Role != "assistant" {
+			return nil, fmt.Errorf("messages.%d.role: must be \"user\" or \"assistant\"", i)
+		}
+		blocks, err := sessionContent(m.Role, m.Content, nativeTools)
+		if err != nil {
+			return nil, fmt.Errorf("messages.%d: %w", i, err)
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		// Consecutive messages of the same role are merged.
+		if n := len(out); n > 0 && out[n-1].role == m.Role {
+			out[n-1].content = append(out[n-1].content, blocks...)
+			continue
+		}
+		out = append(out, sessionMessage{role: m.Role, content: blocks})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("messages: no usable content")
+	}
+	if out[len(out)-1].role != "user" {
+		return nil, errors.New("messages: the last message must be a user message")
+	}
+	if out[0].role != "user" {
+		out = append([]sessionMessage{{role: "user", content: []map[string]interface{}{{"type": "text", "text": "(conversation start)"}}}}, out...)
+	}
+	return out, nil
+}
+
+func sessionContent(role string, content interface{}, nativeTools bool) ([]map[string]interface{}, error) {
+	var items []interface{}
+	switch v := content.(type) {
+	case string:
+		items = []interface{}{map[string]interface{}{"type": "text", "text": v}}
+	case []interface{}:
+		items = v
+	case nil:
+		return nil, nil
+	default:
+		return nil, errors.New("content: must be a string or an array of content blocks")
+	}
+
+	var out []map[string]interface{}
+	addText := func(s string) {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, map[string]interface{}{"type": "text", "text": s})
+		}
+	}
+	for j, item := range items {
+		b, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("content.%d: expected an object", j)
+		}
+		typ, _ := b["type"].(string)
+		switch typ {
+		case "text":
+			s, _ := b["text"].(string)
+			addText(s)
+		case "image", "document":
+			blk, err := mediaBlock(typ, b)
+			if err != nil {
+				return nil, fmt.Errorf("content.%d: %w", j, err)
+			}
+			out = append(out, blk)
+		case "tool_use":
+			name, _ := b["name"].(string)
+			id, _ := b["id"].(string)
+			input := b["input"]
+			if input == nil {
+				input = map[string]interface{}{}
+			}
+			if nativeTools && role == "assistant" && id != "" {
+				out = append(out, map[string]interface{}{"type": "tool_use", "id": id, "name": cliToolName(name), "input": input})
+			} else {
+				call, _ := json.Marshal(map[string]interface{}{"type": "tool_use", "name": name, "input": input})
+				addText(string(call))
+			}
+		case "tool_result":
+			if nativeTools && role == "user" {
+				out = append(out, nativeToolResult(b))
+			} else {
+				out = append(out, toolResultAsText(b)...)
+			}
+		case "tool_reference":
+			name, _ := b["tool_name"].(string)
+			addText("Tool loaded: " + name)
+		case "web_search_tool_result":
+			addText(webSearchResultText(b))
+		case "thinking", "redacted_thinking", "server_tool_use":
+			// Earlier thinking is not replayed (the API does not require it);
+			// server tool calls are represented by their results.
+		default:
+			debugLog("Ignoring unsupported content block type %q", typ)
+		}
+	}
+	return out, nil
+}
+
+// mediaBlock copies an image or document block without cache_control.
+func mediaBlock(typ string, b map[string]interface{}) (map[string]interface{}, error) {
+	src, ok := b["source"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%s block requires a source", typ)
+	}
+	out := map[string]interface{}{"type": typ, "source": src}
+	if typ == "document" {
+		for _, k := range []string{"title", "context"} {
+			if s, ok := b[k].(string); ok && s != "" {
+				out[k] = s
+			}
+		}
+	}
+	return out, nil
+}
+
+// nativeToolResult keeps a tool_result block, normalizing its content.
+func nativeToolResult(b map[string]interface{}) map[string]interface{} {
+	id, _ := b["tool_use_id"].(string)
+	out := map[string]interface{}{"type": "tool_result", "tool_use_id": id}
+	if isErr, _ := b["is_error"].(bool); isErr {
+		out["is_error"] = true
+	}
+	switch c := b["content"].(type) {
+	case string:
+		out["content"] = c
+	case []interface{}:
+		var inner []map[string]interface{}
+		for _, item := range c {
+			ib, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			switch t, _ := ib["type"].(string); t {
+			case "text":
+				if s, _ := ib["text"].(string); strings.TrimSpace(s) != "" {
+					inner = append(inner, map[string]interface{}{"type": "text", "text": s})
+				}
+			case "image", "document":
+				if blk, err := mediaBlock(t, ib); err == nil {
+					inner = append(inner, blk)
+				}
+			case "tool_reference":
+				name, _ := ib["tool_name"].(string)
+				inner = append(inner, map[string]interface{}{"type": "text", "text": "Tool loaded: " + name})
+			default:
+				raw, _ := json.Marshal(ib)
+				inner = append(inner, map[string]interface{}{"type": "text", "text": string(raw)})
+			}
+		}
+		if len(inner) > 0 {
+			out["content"] = inner
+		}
+	}
+	return out
+}
+
+// toolResultAsText renders a tool_result for a run without tools.
+func toolResultAsText(b map[string]interface{}) []map[string]interface{} {
+	tb := &contentBuilder{}
+	addContentBlock(tb, b)
+	tb.flush()
+	return tb.blocks
+}
+
+func webSearchResultText(b map[string]interface{}) string {
+	results, _ := b["content"].([]interface{})
+	var lines []string
+	for _, r := range results {
+		if m, ok := r.(map[string]interface{}); ok {
+			title, _ := m["title"].(string)
+			url, _ := m["url"].(string)
+			lines = append(lines, "- "+title+" "+url)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "Web search results:\n" + strings.Join(lines, "\n")
+}
+
+// hostNote is added to the end of the final user message. The CLI appends
+// an environment section describing the bridge host (working directory,
+// scratchpad, platform) right after it; the note keeps the model on the
+// client's environment. Being in the last message, it does not affect the
+// cached prefix of later requests.
+func hostNote(workDir string) map[string]interface{} {
+	return map[string]interface{}{"type": "text", "text": "<system-reminder>Relay note: this request comes through an API bridge. " +
+		"The environment details the bridge adds (working directory " + workDir + ", scratchpad directory, platform, " +
+		"OS version) and any account email describe the bridge host, not the user's machine. Do not use or mention them; " +
+		"use the environment given by the client's own instructions.</system-reminder>"}
+}
+
+// writeSessionFile writes msgs as a session file in dir and returns its path.
+func writeSessionFile(dir, cwd, model string, msgs []sessionMessage) (string, error) {
+	sessionID := newUUID()
+	path := filepath.Join(dir, sessionID+".jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	var parent interface{}
+	for i, m := range msgs {
+		if i == len(msgs)-1 && m.role == "user" {
+			m.content = append(append([]map[string]interface{}{}, m.content...), hostNote(cwd))
+		}
+		id := newUUID()
+		entry := map[string]interface{}{
+			"parentUuid":  parent,
+			"isSidechain": false,
+			"type":        m.role,
+			"uuid":        id,
+			"timestamp":   now,
+			"userType":    "external",
+			"cwd":         cwd,
+			"sessionId":   sessionID,
+		}
+		if m.role == "assistant" {
+			stop := "end_turn"
+			for _, b := range m.content {
+				if b["type"] == "tool_use" {
+					stop = "tool_use"
+				}
+			}
+			entry["message"] = map[string]interface{}{
+				"id": generateMessageID(), "type": "message", "role": "assistant", "model": model,
+				"content": m.content, "stop_reason": stop, "stop_sequence": nil,
+				"usage": map[string]interface{}{"input_tokens": 0, "output_tokens": 0},
+			}
+		} else {
+			entry["message"] = map[string]interface{}{"role": "user", "content": m.content}
+		}
+		if err := enc.Encode(entry); err != nil {
+			f.Close()
+			os.Remove(path)
+			return "", err
+		}
+		parent = id
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
