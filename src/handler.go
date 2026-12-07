@@ -1,39 +1,101 @@
 package main
 
 import (
+	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 )
 
 var debugMode = os.Getenv("CC_BRIDGE_DEBUG") == "true"
 
-// debugLog prints debug messages if debug mode is enabled
+// maxBodyBytes bounds request bodies (base64 images and PDFs included).
+const maxBodyBytes = 100 << 20
+
+// debugLog prints debug messages if debug mode is enabled.
 func debugLog(format string, args ...interface{}) {
 	if debugMode {
 		log.Printf("[DEBUG] "+format, args...)
 	}
 }
 
-// handleMessages handles POST /v1/messages
-func handleMessages(w http.ResponseWriter, r *http.Request) {
-	// Only accept POST
+type server struct {
+	cfg Config
+	sem chan struct{}
+}
+
+func newServer(cfg Config) *server {
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = 4
+	}
+	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency)}
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/v1/messages", s.requireAuth(http.HandlerFunc(s.handleMessages)))
+	mux.HandleFunc("/health", handleHealth)
+	return mux
+}
+
+// requireAuth checks x-api-key or Authorization: Bearer when a key is configured.
+func (s *server) requireAuth(next http.Handler) http.Handler {
+	if s.cfg.APIKey == "" {
+		return next
+	}
+	want := []byte(s.cfg.APIKey)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("x-api-key")
+		if got == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+				got = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(got), want) != 1 {
+			writeErrorResponse(w, http.StatusUnauthorized, "authentication_error", "invalid x-api-key")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// acquire waits for a free CLI slot or until the client gives up.
+func (s *server) acquire(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *server) release() { <-s.sem }
+
+// handleMessages handles POST /v1/messages.
+func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErrorResponse(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
 		return
 	}
 
-	// Parse request body
 	var req AnthropicRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	body := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeErrorResponse(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body too large")
+			return
+		}
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "Invalid JSON: "+err.Error())
 		return
 	}
+	debugLog("Received request: model=%s, messages=%d, stream=%v, tools=%d", req.Model, len(req.Messages), req.Stream, len(req.Tools))
 
-	debugLog("Received request: model=%s, messages=%d, stream=%v", req.Model, len(req.Messages), req.Stream)
-
-	// Validate required fields
 	if req.Model == "" {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "model: field required")
 		return
@@ -43,124 +105,291 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create vision context for image handling
-	visionCtx := NewVisionContext()
-	defer visionCtx.Cleanup()
-
-	// Process messages for images (extracts base64 to temp files)
-	processedMessages, err := visionCtx.ProcessMessages(req.Messages)
+	content, err := buildUserContent(req.Messages)
 	if err != nil {
-		debugLog("Vision processing error: %v", err)
-		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "Failed to process images: "+err.Error())
+		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-
-	// Get media directories for CLI permissions
-	mediaDirs := visionCtx.GetImageDirs()
-	if visionCtx.HasMedia() {
-		debugLog("Processed %d media files, temp dir: %s", len(visionCtx.Files), visionCtx.TempDir)
-	}
-
-	// Check if request has tools (tool use emulation)
-	hasTools := HasToolsInRequest(req)
-	hasThinking := HasThinkingEnabled(req)
-
-	// Build prompt - use tool-aware conversion if tools present
-	var prompt string
-	modifiedReq := req
-
-	if hasTools {
-		debugLog("Tool use detected: %d tools", len(req.Tools))
-		// Inject tool instructions into system prompt
-		modifiedReq.System = GenerateToolSystemPrompt(req.Tools, req.System, req.ToolChoice)
-		// Convert messages handling tool_use and tool_result blocks
-		prompt = ConvertMessagesWithTools(processedMessages)
-	} else {
-		prompt = buildPrompt(processedMessages)
-	}
-
-	// Add thinking prompt if enabled
-	if hasThinking {
-		debugLog("Extended thinking enabled (simulated)")
-		modifiedReq.System = GenerateThinkingPrompt(req.Thinking, modifiedReq.System)
-	}
-
-	// Route to streaming or non-streaming handler
-	if req.Stream {
-		handleStreamingRequest(w, modifiedReq, prompt, mediaDirs, hasTools)
-		return
-	}
-
-	// Execute CLI
-	cliResp, err := executeCLI(modifiedReq, prompt, mediaDirs)
+	stdin, err := buildStdinMessage(content)
 	if err != nil {
-		debugLog("CLI error: %v", err)
-		writeErrorResponse(w, http.StatusInternalServerError, "api_error", err.Error())
+		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 
-	// Check for tool calls in response
-	if hasTools {
-		toolCalls, _, isToolCall := ParseToolCalls(cliResp.Result)
-		if isToolCall {
-			debugLog("Detected %d tool call(s) in response", len(toolCalls))
-			resp := FormatToolUseResponse(toolCalls, req, Usage{
-				InputTokens:  cliResp.Usage.InputTokens,
-				OutputTokens: cliResp.Usage.OutputTokens,
-			})
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(resp); err != nil {
-				log.Printf("Error encoding tool use response: %v", err)
-			}
+	// Tool use is emulated: tool definitions go into the system prompt and the
+	// model answers with JSON that is converted into tool_use blocks.
+	toolsMode := HasToolsInRequest(req)
+	system := req.SystemText()
+	schema := req.JSONSchema()
+	if toolsMode {
+		system = GenerateToolSystemPrompt(req.Tools, system, req.ToolChoice)
+		if schema == nil && ShouldUseToolSchema(req.ToolChoice) {
+			schema = GenerateToolUseSchema(req.Tools, req.ToolChoice)
+			system += "\n\n---\n\nDeliver the tool call JSON object by calling the StructuredOutput tool."
+		}
+	}
+
+	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
+	spec := runSpec{
+		Model:     primary,
+		Effort:    resolveEffort(req),
+		System:    system,
+		Schema:    schema,
+		MaxTokens: req.MaxTokens,
+		Stdin:     stdin,
+	}
+	opts := relayOptions{includeThinking: wantsThinking(req), schemaMode: schema != nil}
+	if toolsMode {
+		opts.clientTools = map[string]bool{}
+		for _, t := range req.Tools {
+			opts.clientTools[t.Name] = true
+		}
+	}
+
+	ctx := r.Context()
+	if err := s.acquire(ctx); err != nil {
+		return // client went away while queued
+	}
+	defer s.release()
+
+	// Plain streaming: relay events live.
+	if req.Stream && !toolsMode && schema == nil {
+		sink := newSSESink(w)
+		if err := s.run(ctx, spec, fallback, opts, sink); err != nil {
+			s.logRunError(ctx, err)
+			sink.fail(err)
+		}
+		return
+	}
+
+	// Streaming with emulated tools: live while the reply is plain text.
+	if req.Stream && toolsMode && schema == nil {
+		sse := newSSESink(w)
+		gate := newToolGate(sse)
+		if err := s.run(ctx, spec, fallback, opts, gate); err != nil {
+			s.logRunError(ctx, err)
+			sse.fail(err)
 			return
 		}
-	}
-
-	// Check for thinking blocks in response
-	var resp *AnthropicResponse
-	if hasThinking {
-		thinking, answer, foundThinking := ParseThinkingBlocks(cliResp.Result)
-		if foundThinking {
-			debugLog("Parsed thinking block (%d chars)", len(thinking))
-			resp = FormatThinkingResponse(thinking, answer, req, Usage{
-				InputTokens:  cliResp.Usage.InputTokens,
-				OutputTokens: cliResp.Usage.OutputTokens,
-			})
-		} else {
-			// No thinking found, format as normal response
-			resp = formatAnthropicResponse(cliResp, req)
+		if !gate.passthrough {
+			if err := emitFullMessage(sse, applyToolEmulation(gate.col.response())); err != nil {
+				s.logRunError(ctx, err)
+			}
 		}
-	} else {
-		// Format normal response
-		resp = formatAnthropicResponse(cliResp, req)
+		return
 	}
 
-	// Return JSON response
+	// Everything else is collected first.
+	col := newCollector()
+	if err := s.run(ctx, spec, fallback, opts, col); err != nil {
+		s.logRunError(ctx, err)
+		ae := asAPIError(err)
+		writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
+		return
+	}
+	resp := col.response()
+	if toolsMode {
+		resp = applyToolEmulation(resp)
+	}
+	if req.Stream {
+		if err := emitFullMessage(newSSESink(w), resp); err != nil {
+			s.logRunError(ctx, err)
+		}
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.Printf("Error encoding response: %v", err)
 	}
 }
 
-// handleHealth handles GET /health
+func (s *server) logRunError(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		debugLog("Request cancelled by client: %v", err)
+		return
+	}
+	log.Printf("Request failed: %v", err)
+}
+
+// run executes the request, retrying once with the family alias when the
+// exact model ID is unknown to the CLI and nothing has been sent yet.
+func (s *server) run(ctx context.Context, spec runSpec, fallback string, opts relayOptions, sink eventSink) error {
+	emitted, err := s.runOnce(ctx, spec, opts, sink)
+	if err != nil && !emitted && fallback != "" && fallback != spec.Model && isModelNotFound(err) {
+		log.Printf("Model %q not available, retrying with %q", spec.Model, fallback)
+		spec.Model = fallback
+		_, err = s.runOnce(ctx, spec, opts, sink)
+	}
+	return err
+}
+
+// runOnce runs the CLI once and relays a single assistant message to sink.
+// It reports whether anything was sent to sink.
+func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, sink eventSink) (bool, error) {
+	p, err := startCLI(ctx, s.cfg, spec)
+	if err != nil {
+		return false, err
+	}
+	// Stop the CLI as soon as we are done with it. The CLI would otherwise
+	// keep going (e.g. auto-continue after max_tokens), spending quota.
+	defer p.stop()
+
+	// In schema mode the reply is buffered per attempt, because the CLI may
+	// reject the structured output and let the model try again.
+	attemptSink := sink
+	var attempt *collector
+	if opts.schemaMode {
+		attempt = newCollector()
+		attemptSink = attempt
+	}
+	rl := newRelay(attemptSink, opts)
+	emitted := func() bool { return !opts.schemaMode && rl.started }
+
+	commit := func(stop string) (bool, error) {
+		if err := rl.finish(stop); err != nil {
+			return true, err
+		}
+		if attempt != nil {
+			return true, emitFullMessage(sink, attempt.response())
+		}
+		return true, nil
+	}
+
+	// Schema mode bookkeeping: the CLI reports whether it accepted the
+	// structured output (a "user" tool_result line) around the end of the
+	// API call that produced it; act once both are known.
+	var verdict *bool        // CLI verdict on the latest structured output
+	awaitingVerdict := false // message ended with the structured output call
+	resolve := func(ok bool) (done, final bool, err error) {
+		if ok {
+			done, err := commit("end_turn")
+			return done, true, err
+		}
+		debugLog("Structured output rejected by the CLI, waiting for a retry")
+		attempt = newCollector()
+		rl.reset(attempt)
+		verdict, awaitingVerdict = nil, false
+		return false, false, nil
+	}
+
+	for {
+		line, err := p.next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return emitted(), newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
+		}
+
+		switch line.Type {
+		case "stream_event":
+			ended, err := rl.handle(line.Event)
+			if err != nil {
+				return emitted(), err // client write failed
+			}
+			if !ended {
+				continue
+			}
+			if rl.sawClientTool {
+				// The model called a client tool natively; hand it over
+				// before the CLI reports it as unknown.
+				return commit("tool_use")
+			}
+			if opts.schemaMode && !rl.sawStructure && (rl.stopReason == "end_turn" || rl.stopReason == "") {
+				// The model answered in plain text; the CLI will ask it again
+				// to use the StructuredOutput tool.
+				debugLog("No structured output yet, waiting for the CLI to enforce it")
+				attempt = newCollector()
+				rl.reset(attempt)
+				verdict, awaitingVerdict = nil, false
+				continue
+			}
+			if opts.schemaMode && rl.stopReason == "tool_use" && rl.sawStructure {
+				if verdict != nil {
+					if done, fin, err := resolve(*verdict); fin {
+						return done, err
+					}
+					continue
+				}
+				awaitingVerdict = true
+				continue
+			}
+			return commit("")
+
+		case "user":
+			if !opts.schemaMode {
+				continue
+			}
+			ok, isResult := structuredToolResult(line.Message)
+			if !isResult {
+				continue
+			}
+			if awaitingVerdict {
+				if done, fin, err := resolve(ok); fin {
+					return done, err
+				}
+				continue
+			}
+			verdict = &ok
+
+		case "result":
+			if line.IsError {
+				return emitted(), line.resultError()
+			}
+			if !rl.hasBlock {
+				text := line.Result
+				if opts.schemaMode && len(line.StructuredOutput) > 0 && string(line.StructuredOutput) != "null" {
+					text = string(line.StructuredOutput)
+				}
+				if err := rl.synthesizeText(text); err != nil {
+					return emitted(), err
+				}
+			}
+			stop := line.StopReason
+			if opts.schemaMode {
+				stop = "end_turn"
+			}
+			return commit(stop)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return emitted(), ctx.Err()
+	}
+	return emitted(), p.exitError()
+}
+
+// structuredToolResult inspects a CLI "user" line for the result of the
+// StructuredOutput tool. ok is false when the CLI rejected the output.
+func structuredToolResult(raw json.RawMessage) (ok bool, isResult bool) {
+	var msg struct {
+		Content []struct {
+			Type    string `json:"type"`
+			IsError bool   `json:"is_error"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return false, false
+	}
+	for _, c := range msg.Content {
+		if c.Type == "tool_result" {
+			return !c.IsError, true
+		}
+	}
+	return false, false
+}
+
+// handleHealth handles GET /health.
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))
 }
 
-// writeErrorResponse writes an Anthropic-formatted error response
+// writeErrorResponse writes an Anthropic-formatted error response.
 func writeErrorResponse(w http.ResponseWriter, statusCode int, errorType, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-
-	resp := ErrorResponse{
-		Type: "error",
-		Error: ErrorDetail{
-			Type:    errorType,
-			Message: message,
-		},
-	}
-
+	resp := ErrorResponse{Type: "error", Error: ErrorDetail{Type: errorType, Message: message}}
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.Printf("Error encoding error response: %v", err)
 	}

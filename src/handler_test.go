@@ -1,322 +1,533 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
+// fakeCLI wires the server to testdata/fake-claude.sh replaying fixture.
+type fakeCLI struct {
+	t       *testing.T
+	srv     *httptest.Server
+	logFile string
+	stdin   string
+	envFile string
+}
+
+func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI {
+	t.Helper()
+	script, err := filepath.Abs("testdata/fake-claude.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixturePath, _ := filepath.Abs(filepath.Join("testdata", fixture))
+	dir := t.TempDir()
+	f := &fakeCLI{
+		t:       t,
+		logFile: filepath.Join(dir, "args.log"),
+		stdin:   filepath.Join(dir, "stdin.jsonl"),
+		envFile: filepath.Join(dir, "env.txt"),
+	}
+	t.Setenv("FAKE_CLI_FIXTURE", fixturePath)
+	t.Setenv("FAKE_CLI_LOG", f.logFile)
+	t.Setenv("FAKE_CLI_STDIN", f.stdin)
+	t.Setenv("FAKE_CLI_ENV", f.envFile)
+
+	cfg := Config{CLIPath: script, WorkDir: t.TempDir(), MaxConcurrency: 2, ModelMode: "passthrough"}
+	for _, m := range cfgMods {
+		m(&cfg)
+	}
+	f.srv = httptest.NewServer(newServer(cfg).routes())
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeCLI) post(body string, headers ...string) *http.Response {
+	f.t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		f.t.Fatalf("request failed: %v", err)
+	}
+	f.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func (f *fakeCLI) calls() []string {
+	data, _ := os.ReadFile(f.logFile)
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+func (f *fakeCLI) stdinMessage() map[string]interface{} {
+	data, err := os.ReadFile(f.stdin)
+	if err != nil {
+		f.t.Fatalf("stdin not recorded: %v", err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(data, &m); err != nil {
+		f.t.Fatalf("stdin is not one JSON line: %v\n%s", err, data)
+	}
+	return m
+}
+
+func decodeMessage(t *testing.T, resp *http.Response) AnthropicResponse {
+	t.Helper()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	var msg AnthropicResponse
+	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return msg
+}
+
+type sseEvent struct {
+	name string
+	data map[string]interface{}
+}
+
+func readSSE(t *testing.T, resp *http.Response) []sseEvent {
+	t.Helper()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("content-type = %q, body = %s", ct, body)
+	}
+	var events []sseEvent
+	var name string
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case strings.HasPrefix(line, "event: "):
+			name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			var d map[string]interface{}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &d); err != nil {
+				t.Fatalf("bad SSE data %q: %v", line, err)
+			}
+			events = append(events, sseEvent{name, d})
+		}
+	}
+	return events
+}
+
+func jsonEqual(a, b string) bool {
+	var x, y interface{}
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return false
+	}
+	xb, _ := json.Marshal(x)
+	yb, _ := json.Marshal(y)
+	return string(xb) == string(yb)
+}
+
+func eventNames(events []sseEvent) []string {
+	var names []string
+	for _, e := range events {
+		names = append(names, e.name)
+	}
+	return names
+}
+
+func TestMessages_NonStreamingText(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	msg := decodeMessage(t, f.post(`{"model":"claude-haiku-5-5","max_tokens":100,"system":"Be terse.","messages":[{"role":"user","content":"Say hi"}]}`))
+
+	if len(msg.Content) != 1 || msg.Content[0].Type != "text" || msg.Content[0].Text != "Hello there, friend!" {
+		t.Errorf("content = %+v", msg.Content)
+	}
+	if msg.StopReason != "end_turn" {
+		t.Errorf("stop_reason = %q", msg.StopReason)
+	}
+	if msg.Model != "claude-haiku-5-5" || !strings.HasPrefix(msg.ID, "msg_") {
+		t.Errorf("model/id = %q / %q", msg.Model, msg.ID)
+	}
+	if msg.Usage.CacheCreationInputTokens != 881 || msg.Usage.OutputTokens != 10 {
+		t.Errorf("usage = %+v", msg.Usage)
+	}
+
+	args := f.calls()[0]
+	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--system-prompt Be terse.",
+		"--strict-mcp-config", "--safe-mode", "--disable-slash-commands", "--permission-mode dontAsk", "--model claude-haiku-5-5"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("CLI args missing %q: %s", want, args)
+		}
+	}
+	for _, bad := range []string{"--dangerously-skip-permissions", "bypassPermissions", "--append-system-prompt", "--add-dir"} {
+		if strings.Contains(args, bad) {
+			t.Errorf("CLI args must not contain %q: %s", bad, args)
+		}
+	}
+	if env, _ := os.ReadFile(f.envFile); string(env) != "100" {
+		t.Errorf("CLAUDE_CODE_MAX_OUTPUT_TOKENS = %q, want 100", env)
+	}
+	stdin := f.stdinMessage()
+	content := stdin["message"].(map[string]interface{})["content"].([]interface{})
+	if len(content) != 1 || content[0].(map[string]interface{})["text"] != "Say hi" {
+		t.Errorf("stdin content = %v", content)
+	}
+}
+
+func TestMessages_StreamingRelaysEvents(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	events := readSSE(t, f.post(`{"model":"haiku","stream":true,"messages":[{"role":"user","content":"Say hi"}]}`))
+
+	names := eventNames(events)
+	if names[0] != "message_start" || names[len(names)-1] != "message_stop" || names[len(names)-2] != "message_delta" {
+		t.Errorf("event order = %v", names)
+	}
+	var text strings.Builder
+	for _, e := range events {
+		if e.name == "content_block_delta" {
+			text.WriteString(e.data["delta"].(map[string]interface{})["text"].(string))
+		}
+	}
+	if text.String() != "Hello there, friend!" {
+		t.Errorf("streamed text = %q", text.String())
+	}
+	if n := strings.Count(strings.Join(names, ","), "content_block_delta"); n != 3 {
+		t.Errorf("expected the 3 upstream deltas to be relayed as-is, got %d", n)
+	}
+}
+
+func TestMessages_MaxTokensStopsCLI(t *testing.T) {
+	f := newFakeCLI(t, "maxtokens.jsonl")
+	t.Setenv("FAKE_CLI_HANG", "1") // the CLI would keep going; we must stop it
+
+	start := time.Now()
+	msg := decodeMessage(t, f.post(`{"model":"haiku","max_tokens":20,"messages":[{"role":"user","content":"Count to 200"}]}`))
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("request took %v; CLI was not stopped after the first message", elapsed)
+	}
+	if msg.StopReason != "max_tokens" {
+		t.Errorf("stop_reason = %q, want max_tokens", msg.StopReason)
+	}
+	if len(msg.Content) != 1 || msg.Content[0].Type != "text" || !strings.HasPrefix(msg.Content[0].Text, "1 2 3") {
+		t.Errorf("content = %+v", msg.Content)
+	}
+}
+
+func TestMessages_StructuredOutput(t *testing.T) {
+	f := newFakeCLI(t, "schema.jsonl")
+	body := `{"model":"haiku","messages":[{"role":"user","content":"A city in France"}],
+		"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"city":{"type":"string"}}}}}}`
+	msg := decodeMessage(t, f.post(body))
+	if len(msg.Content) != 1 || !jsonEqual(msg.Content[0].Text, `{"city":"Paris"}`) {
+		t.Errorf("content = %+v", msg.Content)
+	}
+	if msg.StopReason != "end_turn" {
+		t.Errorf("stop_reason = %q", msg.StopReason)
+	}
+	if !strings.Contains(f.calls()[0], "--json-schema") {
+		t.Errorf("missing --json-schema: %s", f.calls()[0])
+	}
+}
+
+func TestMessages_StructuredOutputStreaming(t *testing.T) {
+	f := newFakeCLI(t, "schema.jsonl")
+	body := `{"model":"haiku","stream":true,"messages":[{"role":"user","content":"A city"}],
+		"output_format":{"type":"json_schema","schema":{"type":"object"}}}`
+	events := readSSE(t, f.post(body))
+	var text string
+	for _, e := range events {
+		if e.name == "content_block_delta" {
+			text += e.data["delta"].(map[string]interface{})["text"].(string)
+		}
+	}
+	if !jsonEqual(text, `{"city":"Paris"}`) {
+		t.Errorf("streamed text = %q (events %v)", text, eventNames(events))
+	}
+}
+
+func TestMessages_ForcedToolChoice(t *testing.T) {
+	f := newFakeCLI(t, "tool_any.jsonl")
+	body := `{"model":"haiku","messages":[{"role":"user","content":"Weather in Paris?"}],
+		"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"location":{"type":"string"}}}}],
+		"tool_choice":{"type":"any"}}`
+	msg := decodeMessage(t, f.post(body))
+	if msg.StopReason != "tool_use" || len(msg.Content) != 1 || msg.Content[0].Type != "tool_use" {
+		t.Fatalf("response = %+v", msg)
+	}
+	if msg.Content[0].Name != "get_weather" || msg.Content[0].Input.(map[string]interface{})["location"] != "Paris" {
+		t.Errorf("tool call = %+v", msg.Content[0])
+	}
+	args := f.calls()[0]
+	if !strings.Contains(args, "--json-schema") || !strings.Contains(args, "get_weather") {
+		t.Errorf("args = %s", args)
+	}
+	if strings.Contains(args, "--tools Bash") || strings.Contains(args, "Read") {
+		t.Errorf("client tools must not map to real CLI tools: %s", args)
+	}
+}
+
+func TestMessages_ToolCallStreaming(t *testing.T) {
+	f := newFakeCLI(t, "tool_auto.jsonl")
+	body := `{"model":"haiku","stream":true,"messages":[{"role":"user","content":"Weather?"}],
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`
+	events := readSSE(t, f.post(body))
+
+	var sawToolStart, sawJSON bool
+	var stop string
+	for _, e := range events {
+		switch e.name {
+		case "content_block_start":
+			cb := e.data["content_block"].(map[string]interface{})
+			if cb["type"] == "text" {
+				t.Errorf("raw JSON text block leaked to the client")
+			}
+			sawToolStart = cb["type"] == "tool_use" && cb["name"] == "get_weather"
+		case "content_block_delta":
+			sawJSON = e.data["delta"].(map[string]interface{})["type"] == "input_json_delta"
+		case "message_delta":
+			stop = e.data["delta"].(map[string]interface{})["stop_reason"].(string)
+		}
+	}
+	if !sawToolStart || !sawJSON || stop != "tool_use" {
+		t.Errorf("tool streaming wrong: start=%v json=%v stop=%q events=%v", sawToolStart, sawJSON, stop, eventNames(events))
+	}
+}
+
+func TestMessages_ToolsWithTextReplyStreamsLive(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	body := `{"model":"haiku","stream":true,"messages":[{"role":"user","content":"Hi"}],
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`
+	events := readSSE(t, f.post(body))
+	if n := strings.Count(strings.Join(eventNames(events), ","), "content_block_delta"); n != 3 {
+		t.Errorf("plain-text reply should be relayed delta by delta, got %d deltas", n)
+	}
+}
+
+func TestMessages_RetiredModelFallsBackToAlias(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	bad, _ := filepath.Abs("testdata/badmodel.jsonl")
+	t.Setenv("FAKE_CLI_BAD_MODEL", "claude-3-5-haiku-20241022")
+	t.Setenv("FAKE_CLI_BAD_FIXTURE", bad)
+
+	msg := decodeMessage(t, f.post(`{"model":"claude-3-5-haiku-20241022","messages":[{"role":"user","content":"hi"}]}`))
+	if msg.Content[0].Text != "Hello there, friend!" {
+		t.Errorf("content = %+v", msg.Content)
+	}
+	calls := f.calls()
+	if len(calls) != 2 || !strings.Contains(calls[1], "--model haiku") {
+		t.Errorf("expected retry with alias, calls = %q", calls)
+	}
+}
+
+func TestMessages_UnknownModelReturns404(t *testing.T) {
+	f := newFakeCLI(t, "badmodel.jsonl")
+	resp := f.post(`{"model":"claude-nonexistent-9","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if e.Error.Type != "not_found_error" || !strings.Contains(e.Error.Message, "claude-nonexistent-9") {
+		t.Errorf("error = %+v", e)
+	}
+}
+
+func TestMessages_ThinkingFilteredUnlessRequested(t *testing.T) {
+	f := newFakeCLI(t, "thinking.jsonl")
+	msg := decodeMessage(t, f.post(`{"model":"sonnet","messages":[{"role":"user","content":"Is 391 prime?"}]}`))
+	for _, b := range msg.Content {
+		if b.Type == "thinking" {
+			t.Errorf("thinking block returned without being requested")
+		}
+	}
+	if len(msg.Content) != 1 || !strings.Contains(msg.Content[0].Text, "17") {
+		t.Errorf("content = %+v", msg.Content)
+	}
+
+	msg = decodeMessage(t, f.post(`{"model":"sonnet","thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":"Is 391 prime?"}]}`))
+	if len(msg.Content) != 2 || msg.Content[0].Type != "thinking" || msg.Content[0].Signature != "sig_test" || msg.Content[1].Type != "text" {
+		t.Errorf("content = %+v", msg.Content)
+	}
+	if !strings.Contains(f.calls()[1], "--effort medium") {
+		t.Errorf("thinking budget not mapped to --effort: %s", f.calls()[1])
+	}
+}
+
+func TestMessages_MultiTurnWithImage(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	body := `{"model":"haiku","system":[{"type":"text","text":"Part one."},{"type":"text","text":"Part two.","cache_control":{"type":"ephemeral"}}],
+		"messages":[
+		{"role":"user","content":"Remember the number 7."},
+		{"role":"assistant","content":"OK."},
+		{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="},"cache_control":{"type":"ephemeral"}},{"type":"text","text":"What is in the image?"}]}]}`
+	decodeMessage(t, f.post(body))
+
+	content := f.stdinMessage()["message"].(map[string]interface{})["content"].([]interface{})
+	if len(content) != 3 {
+		t.Fatalf("expected text, image, text blocks; got %v", content)
+	}
+	first := content[0].(map[string]interface{})["text"].(string)
+	for _, want := range []string{"User:", "Remember the number 7.", "Assistant:", "OK."} {
+		if !strings.Contains(first, want) {
+			t.Errorf("transcript missing %q: %s", want, first)
+		}
+	}
+	img := content[1].(map[string]interface{})
+	if img["type"] != "image" || img["cache_control"] != nil {
+		t.Errorf("image block = %v", img)
+	}
+	if !strings.Contains(f.calls()[0], "--system-prompt Part one.") {
+		t.Errorf("system array not flattened: %s", f.calls()[0])
+	}
+}
+
+func TestMessages_CLIFailure(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	t.Setenv("FAKE_CLI_FIXTURE", "/dev/null")
+	resp := f.post(`{"model":"haiku","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d", resp.StatusCode)
+	}
+	resp = f.post(`{"model":"haiku","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusInternalServerError || resp.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("streaming error before output should be a plain HTTP error, got %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
+func TestMessages_Auth(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl", func(c *Config) { c.APIKey = "secret" })
+	body := `{"model":"haiku","messages":[{"role":"user","content":"hi"}]}`
+	if resp := f.post(body); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("no key: status = %d", resp.StatusCode)
+	}
+	if resp := f.post(body, "x-api-key", "wrong"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("wrong key: status = %d", resp.StatusCode)
+	}
+	if resp := f.post(body, "x-api-key", "secret"); resp.StatusCode != http.StatusOK {
+		t.Errorf("x-api-key: status = %d", resp.StatusCode)
+	}
+	if resp := f.post(body, "Authorization", "Bearer secret"); resp.StatusCode != http.StatusOK {
+		t.Errorf("bearer: status = %d", resp.StatusCode)
+	}
+	health, _ := http.Get(f.srv.URL + "/health")
+	if health.StatusCode != http.StatusOK {
+		t.Errorf("health should not require auth")
+	}
+}
+
+func TestMessages_BadRequests(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	cases := map[string]string{
+		"invalid json":    `{invalid`,
+		"missing model":   `{"messages":[{"role":"user","content":"hi"}]}`,
+		"missing msgs":    `{"model":"haiku"}`,
+		"empty msgs":      `{"model":"haiku","messages":[]}`,
+		"bad role":        `{"model":"haiku","messages":[{"role":"system","content":"hi"}]}`,
+		"empty content":   `{"model":"haiku","messages":[{"role":"user","content":""}]}`,
+		"image no source": `{"model":"haiku","messages":[{"role":"user","content":[{"type":"image"}]}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			resp := f.post(body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %d", resp.StatusCode)
+			}
+			var e ErrorResponse
+			json.NewDecoder(resp.Body).Decode(&e)
+			if e.Type != "error" || e.Error.Type != "invalid_request_error" {
+				t.Errorf("error = %+v", e)
+			}
+		})
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, f.srv.URL+"/v1/messages", nil)
+	resp, _ := http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET status = %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(f.logFile); err == nil {
+		t.Errorf("CLI must not run for invalid requests")
+	}
+}
+
 func TestHandleHealth(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	w := httptest.NewRecorder()
-
-	handleHealth(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("handleHealth() status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-
-	body := w.Body.String()
-	if body != "OK" {
-		t.Errorf("handleHealth() body = %q, want %q", body, "OK")
+	rec := httptest.NewRecorder()
+	handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+		t.Errorf("health = %d %q", rec.Code, rec.Body.String())
 	}
 }
 
-func TestHandleMessages_MethodNotAllowed(t *testing.T) {
-	methods := []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch}
-
-	for _, method := range methods {
-		t.Run(method, func(t *testing.T) {
-			req := httptest.NewRequest(method, "/v1/messages", nil)
-			w := httptest.NewRecorder()
-
-			handleMessages(w, req)
-
-			resp := w.Result()
-			if resp.StatusCode != http.StatusMethodNotAllowed {
-				t.Errorf("handleMessages(%s) status = %d, want %d", method, resp.StatusCode, http.StatusMethodNotAllowed)
-			}
-
-			var errResp ErrorResponse
-			json.NewDecoder(resp.Body).Decode(&errResp)
-			if errResp.Error.Type != "invalid_request_error" {
-				t.Errorf("error type = %q, want %q", errResp.Error.Type, "invalid_request_error")
-			}
-		})
+func TestLoggingMiddleware_CapturesStatusAndFlushes(t *testing.T) {
+	h := loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := w.(http.Flusher); !ok {
+			t.Error("wrapped writer must implement http.Flusher")
+		}
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusTeapot {
+		t.Errorf("status = %d", rec.Code)
 	}
 }
 
-func TestHandleMessages_InvalidJSON(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("not json"))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	handleMessages(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+func TestMessages_NativeClientToolCall(t *testing.T) {
+	for _, forced := range []bool{false, true} {
+		f := newFakeCLI(t, "native_tool.jsonl")
+		t.Setenv("FAKE_CLI_HANG", "1")
+		choice := ""
+		if forced {
+			choice = `,"tool_choice":{"type":"any"}`
+		}
+		body := `{"model":"haiku","messages":[{"role":"user","content":"Weather in Tokyo?"}],
+			"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]` + choice + `}`
+		msg := decodeMessage(t, f.post(body))
+		if msg.StopReason != "tool_use" || len(msg.Content) != 1 {
+			t.Fatalf("forced=%v: response = %+v", forced, msg)
+		}
+		b := msg.Content[0]
+		if b.Type != "tool_use" || b.Name != "get_weather" || b.Input.(map[string]interface{})["location"] != "Tokyo" || b.ID == "toolu_01Upstream" {
+			t.Errorf("forced=%v: tool block = %+v", forced, b)
+		}
 	}
 
-	var errResp ErrorResponse
-	json.NewDecoder(resp.Body).Decode(&errResp)
-	if errResp.Error.Type != "invalid_request_error" {
-		t.Errorf("error type = %q, want %q", errResp.Error.Type, "invalid_request_error")
+	f := newFakeCLI(t, "native_tool.jsonl")
+	events := readSSE(t, f.post(`{"model":"haiku","stream":true,"messages":[{"role":"user","content":"Weather?"}],
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`))
+	var partial, stop string
+	for _, e := range events {
+		switch e.name {
+		case "content_block_delta":
+			partial += e.data["delta"].(map[string]interface{})["partial_json"].(string)
+		case "message_delta":
+			stop = e.data["delta"].(map[string]interface{})["stop_reason"].(string)
+		}
 	}
-	if !strings.Contains(errResp.Error.Message, "Invalid JSON") {
-		t.Errorf("error message = %q, should contain 'Invalid JSON'", errResp.Error.Message)
-	}
-}
-
-func TestHandleMessages_MissingModel(t *testing.T) {
-	body := `{"messages": [{"role": "user", "content": "Hello"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	handleMessages(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-	}
-
-	var errResp ErrorResponse
-	json.NewDecoder(resp.Body).Decode(&errResp)
-	if !strings.Contains(errResp.Error.Message, "model") {
-		t.Errorf("error message = %q, should mention 'model'", errResp.Error.Message)
+	if !jsonEqual(partial, `{"location":"Tokyo"}`) || stop != "tool_use" {
+		t.Errorf("stream: partial=%q stop=%q events=%v", partial, stop, eventNames(events))
 	}
 }
 
-func TestHandleMessages_MissingMessages(t *testing.T) {
-	body := `{"model": "claude-sonnet-4-20250514"}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	handleMessages(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+func TestMessages_StructuredOutputAfterPlainTextReply(t *testing.T) {
+	// The model first answers in text; the CLI then enforces the schema and
+	// the model calls StructuredOutput. Only the structured output counts.
+	f := newFakeCLI(t, "schema_retry.jsonl")
+	body := `{"model":"haiku","messages":[{"role":"user","content":"A city"}],
+		"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`
+	msg := decodeMessage(t, f.post(body))
+	if len(msg.Content) != 1 || !jsonEqual(msg.Content[0].Text, `{"city":"Paris"}`) {
+		t.Errorf("content = %+v", msg.Content)
 	}
-
-	var errResp ErrorResponse
-	json.NewDecoder(resp.Body).Decode(&errResp)
-	if !strings.Contains(errResp.Error.Message, "messages") {
-		t.Errorf("error message = %q, should mention 'messages'", errResp.Error.Message)
-	}
-}
-
-func TestHandleMessages_EmptyMessages(t *testing.T) {
-	body := `{"model": "claude-sonnet-4-20250514", "messages": []}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	handleMessages(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-	}
-}
-
-func TestWriteErrorResponse(t *testing.T) {
-	tests := []struct {
-		name       string
-		statusCode int
-		errorType  string
-		message    string
-	}{
-		{"bad request", http.StatusBadRequest, "invalid_request_error", "Bad request"},
-		{"internal error", http.StatusInternalServerError, "api_error", "Something went wrong"},
-		{"rate limit", http.StatusTooManyRequests, "rate_limit_error", "Too many requests"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			writeErrorResponse(w, tt.statusCode, tt.errorType, tt.message)
-
-			resp := w.Result()
-			if resp.StatusCode != tt.statusCode {
-				t.Errorf("status = %d, want %d", resp.StatusCode, tt.statusCode)
-			}
-
-			if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
-				t.Errorf("Content-Type = %q, want %q", ct, "application/json")
-			}
-
-			var errResp ErrorResponse
-			json.NewDecoder(resp.Body).Decode(&errResp)
-			if errResp.Type != "error" {
-				t.Errorf("type = %q, want %q", errResp.Type, "error")
-			}
-			if errResp.Error.Type != tt.errorType {
-				t.Errorf("error.type = %q, want %q", errResp.Error.Type, tt.errorType)
-			}
-			if errResp.Error.Message != tt.message {
-				t.Errorf("error.message = %q, want %q", errResp.Error.Message, tt.message)
-			}
-		})
-	}
-}
-
-func TestLoggingMiddleware(t *testing.T) {
-	// Create a simple handler that returns 200
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
-
-	// Wrap with logging middleware
-	logged := loggingMiddleware(handler)
-
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	w := httptest.NewRecorder()
-
-	logged.ServeHTTP(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-}
-
-func TestResponseWriter_Flush(t *testing.T) {
-	w := httptest.NewRecorder()
-	wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-
-	// Should not panic
-	wrapped.Flush()
-
-	// Verify it still works as a ResponseWriter
-	wrapped.WriteHeader(http.StatusCreated)
-	if wrapped.statusCode != http.StatusCreated {
-		t.Errorf("statusCode = %d, want %d", wrapped.statusCode, http.StatusCreated)
-	}
-}
-
-func TestFormatAnthropicResponse(t *testing.T) {
-	cliResp := &CLIResponse{
-		Type:      "result",
-		Subtype:   "success",
-		Result:    "Hello, world!",
-		SessionID: "test-session",
-		Usage: CLIUsage{
-			InputTokens:  10,
-			OutputTokens: 5,
-		},
-	}
-
-	req := AnthropicRequest{
-		Model: "claude-sonnet-4-20250514",
-	}
-
-	resp := formatAnthropicResponse(cliResp, req)
-
-	if resp.Type != "message" {
-		t.Errorf("type = %q, want %q", resp.Type, "message")
-	}
-	if resp.Role != "assistant" {
-		t.Errorf("role = %q, want %q", resp.Role, "assistant")
-	}
-	if resp.Model != req.Model {
-		t.Errorf("model = %q, want %q", resp.Model, req.Model)
-	}
-	if resp.StopReason != "end_turn" {
-		t.Errorf("stop_reason = %q, want %q", resp.StopReason, "end_turn")
-	}
-	if len(resp.Content) != 1 {
-		t.Fatalf("content length = %d, want 1", len(resp.Content))
-	}
-	if resp.Content[0].Type != "text" {
-		t.Errorf("content[0].type = %q, want %q", resp.Content[0].Type, "text")
-	}
-	if resp.Content[0].Text != "Hello, world!" {
-		t.Errorf("content[0].text = %q, want %q", resp.Content[0].Text, "Hello, world!")
-	}
-	if resp.Usage.InputTokens != 10 {
-		t.Errorf("usage.input_tokens = %d, want %d", resp.Usage.InputTokens, 10)
-	}
-	if resp.Usage.OutputTokens != 5 {
-		t.Errorf("usage.output_tokens = %d, want %d", resp.Usage.OutputTokens, 5)
-	}
-	if !strings.HasPrefix(resp.ID, "msg_") {
-		t.Errorf("id = %q, should start with 'msg_'", resp.ID)
-	}
-}
-
-func TestGenerateMessageID(t *testing.T) {
-	id1 := generateMessageID()
-	id2 := generateMessageID()
-
-	if !strings.HasPrefix(id1, "msg_") {
-		t.Errorf("id = %q, should start with 'msg_'", id1)
-	}
-
-	if len(id1) < 10 {
-		t.Errorf("id length = %d, should be at least 10", len(id1))
-	}
-
-	// IDs should be unique (with high probability)
-	if id1 == id2 {
-		t.Errorf("generated IDs should be unique: %q == %q", id1, id2)
-	}
-}
-
-// Test request parsing with various content formats
-func TestRequestParsing(t *testing.T) {
-	tests := []struct {
-		name    string
-		body    string
-		wantErr bool
-	}{
-		{
-			name:    "simple request",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello"}]}`,
-			wantErr: false,
-		},
-		{
-			name:    "with system prompt",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello"}], "system": "Be helpful"}`,
-			wantErr: false,
-		},
-		{
-			name:    "with temperature",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello"}], "temperature": 0.7}`,
-			wantErr: false,
-		},
-		{
-			name:    "with max_tokens",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 1024}`,
-			wantErr: false,
-		},
-		{
-			name:    "content as array",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]}`,
-			wantErr: false,
-		},
-		{
-			name:    "with stream true",
-			body:    `{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello"}], "stream": true}`,
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var req AnthropicRequest
-			err := json.NewDecoder(bytes.NewReader([]byte(tt.body))).Decode(&req)
-
-			if (err != nil) != tt.wantErr {
-				t.Errorf("parse error = %v, wantErr = %v", err, tt.wantErr)
-			}
-		})
+	if msg.Usage.OutputTokens <= 24 {
+		t.Errorf("usage should cover both API calls: %+v", msg.Usage)
 	}
 }

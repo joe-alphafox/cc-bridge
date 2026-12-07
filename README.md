@@ -106,9 +106,11 @@ What does this little bridge do? *Everything.*
 ### 1. Install Claude Code CLI
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 claude --version
 ```
+
+Keep the CLI up to date: CC-Bridge relies on recent flags such as `--include-partial-messages`, `--input-format stream-json`, `--safe-mode` and `--effort`.
 
 ### 2. Authenticate
 
@@ -180,7 +182,7 @@ make build
 curl -X POST http://localhost:8321/v1/messages \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "claude-sonnet-4-20250514",
+    "model": "claude-sonnet-5-5",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
@@ -200,7 +202,7 @@ const client = new Anthropic({
 });
 
 const message = await client.messages.create({
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-5',
   max_tokens: 1024,
   messages: [{ role: 'user', content: 'Hello!' }],
 });
@@ -217,7 +219,7 @@ client = anthropic.Anthropic(
 )
 
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Hello!"}]
 )
@@ -264,7 +266,10 @@ Anthropic API
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--port` | `8321` | Server port |
-| `--host` | `0.0.0.0` | Bind address |
+| `--host` | `127.0.0.1` | Bind address (non-loopback requires `--api-key`) |
+| `--api-key` | none | Require this key in `x-api-key` or `Authorization: Bearer` |
+| `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
+| `--max-concurrency` | `4` | Maximum concurrent Claude CLI processes |
 
 ### Environment Variables
 
@@ -273,7 +278,11 @@ Environment variables are used as fallbacks when flags are not provided.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CC_BRIDGE_PORT` | `8321` | Server port |
-| `CC_BRIDGE_HOST` | `0.0.0.0` | Bind address |
+| `CC_BRIDGE_HOST` | `127.0.0.1` | Bind address |
+| `CC_BRIDGE_API_KEY` | none | Same as `--api-key` |
+| `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
+| `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
+| `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` (exact model IDs, alias fallback) or `alias` |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -288,9 +297,12 @@ cc-bridge/
 │   ├── main.go            # HTTP server entry point
 │   ├── handler.go         # Request handlers
 │   ├── types.go           # Type definitions
-│   ├── cli.go             # Claude CLI execution
-│   ├── mapper.go          # API params ↔ CLI flags
-│   ├── streaming.go       # SSE streaming support
+│   ├── cli.go             # CLI flags, model/effort mapping, process handling
+│   ├── content.go         # API messages → one stream-json user turn
+│   ├── relay.go           # CLI stream events → API events / responses
+│   ├── streaming.go       # SSE output and tool-call stream gating
+│   ├── tools.go           # Tool use emulation
+│   ├── testdata/          # Fake CLI + captured CLI output for unit tests
 │   └── *_test.go          # Tests
 ├── app/macos/             # macOS menu bar app (Swift)
 │   ├── Sources/           # Swift source files
@@ -336,14 +348,16 @@ make test-integration
 |---------|--------|-------|
 | Non-streaming | ✅ | Full support |
 | Streaming (SSE) | ✅ | All events: message_start, content_block_*, message_delta, message_stop |
-| System prompts | ✅ | Via `--append-system-prompt` |
-| Vision (images) | ✅ | Base64 and URL (JPEG, PNG, GIF, WebP) |
-| Documents (PDF) | ✅ | Base64 PDFs via Read tool |
-| Tool use | ✅ | Full cycle: definitions → tool_use → tool_result |
-| Tool choice | ✅ | `auto`, `any`, `tool` with JSON schema enforcement |
-| Structured output | ✅ | Native via `--json-schema` flag |
-| Extended thinking | ✅ | Simulated via `<thinking>` blocks |
-| All models | ✅ | opus, sonnet, haiku |
+| Streaming latency | ✅ | Real token-by-token streaming (`--include-partial-messages`) |
+| System prompts | ✅ | Replaces Claude Code's own prompt (`--system-prompt`); string or text-block array |
+| Vision (images) | ✅ | Base64 and URL, sent to the CLI as native image blocks |
+| Documents (PDF) | ✅ | Base64 and URL, sent as native document blocks |
+| Tool use | ✅ | Full cycle: definitions → tool_use → tool_result (emulated, never executed locally) |
+| Tool choice | ✅ | `auto`, `any`, `tool`, `none` with JSON schema enforcement |
+| Structured output | ✅ | `output_config.format` / `output_format` via `--json-schema` |
+| Extended thinking | ✅ | Real thinking blocks (text is omitted by the CLI); effort via `--effort` |
+| `max_tokens` | ✅ | Enforced, returns `stop_reason: "max_tokens"` |
+| All models | ✅ | Exact model IDs passed through, alias fallback for retired IDs |
 
 ### CLI Limitation: Sampling Parameters
 
@@ -354,7 +368,6 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 | `temperature` | ⚠️ Accepted, ignored | No `--temperature` flag exists |
 | `top_p` | ⚠️ Accepted, ignored | No `--top-p` flag exists |
 | `top_k` | ⚠️ Accepted, ignored | No `--top-k` flag exists |
-| `max_tokens` | ⚠️ Accepted, ignored | No `--max-tokens` flag exists |
 | `stop_sequences` | ⚠️ Accepted, ignored | No `--stop-sequences` flag exists |
 
 **This is a CLI limitation, not a CC-Bridge limitation.** Claude uses its default sampling behavior. For most use cases, this works fine. If you need precise control over sampling, you'll need direct API access.
@@ -363,9 +376,8 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Extended thinking | ✅ Simulated | Works via `<thinking>` prompt engineering |
-| `bash_20250124` | ✅ Supported | Maps to CLI Bash tool |
-| `text_editor_20250124` | ✅ Supported | Maps to CLI Edit tool |
+| `bash_20250124` | ✅ Emulated | Returned to the client as `tool_use`; never run on the bridge |
+| `text_editor_20250124` / `_20250728` | ✅ Emulated | Returned to the client as `tool_use`; never run on the bridge |
 | Computer use (mouse/keyboard) | ❌ | Requires `anthropic-beta` header |
 | Prompt caching | ❌ | Requires `anthropic-beta` header |
 | Batch API | ❌ | Different endpoint (`/v1/messages/batches`) |
@@ -374,8 +386,7 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Reason |
 |---------|--------|--------|
-| Native thinking tokens | ✅ Simulated | CLI blocks beta headers, simulated via prompt engineering |
-| Precise token counting | ⚠️ Estimated | Usage is estimated from CLI output |
+| Thinking text | ⚠️ Omitted | Thinking blocks are real but the CLI does not expose their text |
 | Beta headers | ❌ | CLI blocks custom `anthropic-beta` headers |
 
 ---
@@ -386,8 +397,15 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 | Flag | Purpose |
 |------|---------|
+| `--input-format stream-json` | Whole request (text, images, PDFs) sent as one native user turn on stdin |
+| `--output-format stream-json --include-partial-messages` | Raw API stream events, relayed as they arrive |
+| `--system-prompt` | Your system prompt replaces Claude Code's own |
+| `--tools ""` | No built-in tools: nothing can run on the bridge machine |
+| `--safe-mode --setting-sources "" --strict-mcp-config --disable-slash-commands` | Your CLAUDE.md, hooks, plugins, skills and MCP servers stay out of requests |
+| `--permission-mode dontAsk` | Anything that would need permission is denied |
 | `--no-session-persistence` | Ephemeral sessions, no disk I/O |
-| `--dangerously-skip-permissions` | Bridge handles security, skip CLI prompts |
+
+The CLI runs in an empty temporary directory, is stopped as soon as the response is complete (or the client disconnects), and at most `--max-concurrency` CLI processes run at once.
 
 ---
 
@@ -395,7 +413,7 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 Nothing's perfect (except maybe Claude). Here's the fine print:
 
-1. **Process overhead** - ~100-200ms latency per request from CLI spawning (a small price for freedom)
+1. **Process overhead** - a second or so of latency per request from CLI startup (a small price for freedom)
 2. **Single-user** - No multi-tenant support (it's a bridge, not a highway)
 3. **No session persistence** - Each request is independent (by design, we're stateless rebels)
 4. **Sampling parameters ignored** - Temperature, top_p, top_k use Claude defaults (the CLI doesn't expose these knobs)
@@ -408,10 +426,10 @@ CC-Bridge supports structured output via the CLI's `--json-schema` flag:
 
 ```python
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Extract the name and email"}],
-    output_format={
+    output_config={"format": {
         "type": "json_schema",
         "schema": {
             "type": "object",
@@ -421,32 +439,30 @@ message = client.messages.create(
             },
             "required": ["name", "email"]
         }
-    }
+    }}
 )
 ```
 
 ---
 
-## Extended Thinking (Simulated)
+## Extended Thinking
 
-CC-Bridge simulates extended thinking via prompt engineering. When enabled, Claude shows its reasoning in `<thinking>` blocks:
+Thinking blocks are returned only when the request enables `thinking`; `budget_tokens` (or `output_config.effort`) sets the CLI's `--effort` level:
 
 ```python
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
-    max_tokens=2048,
+    model="claude-sonnet-5-5",
+    max_tokens=8000,
     messages=[{"role": "user", "content": "What is 127 * 43?"}],
-    thinking={"type": "enabled", "budget_tokens": 5000}
+    thinking={"type": "enabled", "budget_tokens": 5000}   # → --effort medium
 )
 
-# Response includes thinking block:
-# content[0].type == "thinking"
-# content[0].thinking == "Let me work through this step by step..."
-# content[1].type == "text"
-# content[1].text == "127 × 43 = 5,461"
+# content may include a thinking block before the answer:
+# content[0].type == "thinking"   (thinking text omitted by the CLI, signature present)
+# content[-1].type == "text"
 ```
 
-**Note:** This is simulated thinking via prompt engineering, not native API thinking tokens. The `budget_tokens` parameter is accepted for compatibility but doesn't limit actual token usage.
+The CLI does not expose the thinking text, so `thinking` is empty; the model decides whether to think at all at lower effort levels.
 
 ---
 
@@ -457,7 +473,7 @@ CC-Bridge emulates Anthropic's tool use protocol through prompt engineering. You
 ```python
 # This works with CC-Bridge!
 message = client.messages.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-sonnet-5-5",
     max_tokens=1024,
     tools=[{
         "name": "get_weather",

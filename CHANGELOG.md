@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0
+
+Reworked for current Claude Code CLI releases.
+
+### Security
+- Bind to `127.0.0.1` by default; refuse non-loopback addresses without `--api-key` (override with `--allow-unauthenticated`).
+- Optional API key auth (`x-api-key` or `Authorization: Bearer`).
+- The CLI no longer runs with `--dangerously-skip-permissions` / `bypassPermissions`, and client tool names are no longer mapped to real CLI tools (Bash, Write, Edit...). The CLI runs with no built-in tools and `--permission-mode dontAsk`.
+- The CLI runs in an empty temp directory with `--safe-mode`, `--setting-sources ""`, `--strict-mcp-config` and `--disable-slash-commands`, so host CLAUDE.md files, hooks, plugins and MCP servers do not leak into requests.
+- Request bodies capped at 100 MB; concurrent CLI processes capped (`--max-concurrency`, default 4).
+
+### Fixes
+- Streaming no longer splits multi-byte UTF-8 characters (Chinese, emoji) into `�`.
+- The CLI process is terminated when the client disconnects or the response is complete.
+- CLI errors are reported in streaming mode too, with the API's status code and error type (e.g. 404 `not_found_error`, 429 `rate_limit_error`).
+- No line-length limit on CLI output.
+- Message and tool IDs use `crypto/rand`.
+- `system` accepts an array of text blocks.
+
+### Changes
+- Real token-by-token streaming via `--include-partial-messages`; upstream events are relayed as-is.
+- Requests are sent as one stream-json user turn: images and PDFs are native content blocks (no temp files, no Read tool round trip).
+- `--system-prompt` replaces Claude Code's system prompt instead of appending to it.
+- Exact model IDs are passed to the CLI (supports `fable` and any current model); unknown IDs retry once with the family alias. `CC_BRIDGE_MODEL_MODE=alias` restores alias-only mapping.
+- `max_tokens` is enforced and yields `stop_reason: "max_tokens"`.
+- `thinking` / `output_config.effort` map to `--effort`; real thinking blocks are returned when requested (simulated `<thinking>` prompting removed).
+- `output_config.format` supported alongside `output_format`; structured output waits for the CLI's validation.
+- Native calls to client tools are passed through as `tool_use`; tool-enabled streams send plain-text replies live.
+- Usage includes `cache_creation_input_tokens` and `cache_read_input_tokens`; `stop_reason` reflects the real value.
+- Unit tests use a fake CLI that replays captured CLI output; integration tests cover text, streaming, images/PDF, structured output, tools, max_tokens, model fallback and thinking.
+
 ## 0.1.1 - 0.1.7
 
 Testing GitHub Actions release workflow and auto-update for the macOS app.

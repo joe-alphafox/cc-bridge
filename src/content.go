@@ -1,0 +1,189 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// The Claude CLI receives the whole request as a single user turn over
+// --input-format stream-json. Images and PDFs travel as native content
+// blocks, so no temp files and no Read tool are needed.
+
+const transcriptHeader = "The conversation so far is shown below as a transcript. " +
+	"Reply to the final user message as the assistant. " +
+	"Do not prefix your reply with \"Assistant:\"."
+
+const prefillInstruction = "The transcript ends with the start of your reply. " +
+	"Continue it from exactly where it stops and output only the continuation."
+
+// contentBuilder collects content blocks, merging adjacent text.
+type contentBuilder struct {
+	blocks  []map[string]interface{}
+	pending []string
+	items   int // pieces of real message content (markers excluded)
+}
+
+// marker adds framing text that is not part of the user's content.
+func (b *contentBuilder) marker(s string) {
+	b.pending = append(b.pending, s)
+}
+
+func (b *contentBuilder) text(s string) {
+	if strings.TrimSpace(s) != "" {
+		b.pending = append(b.pending, s)
+		b.items++
+	}
+}
+
+func (b *contentBuilder) block(m map[string]interface{}) {
+	b.flush()
+	b.blocks = append(b.blocks, m)
+	b.items++
+}
+
+func (b *contentBuilder) flush() {
+	if len(b.pending) > 0 {
+		b.blocks = append(b.blocks, map[string]interface{}{"type": "text", "text": strings.Join(b.pending, "\n\n")})
+		b.pending = nil
+	}
+}
+
+// buildUserContent converts the API messages into content blocks for one CLI user turn.
+func buildUserContent(messages []Message) ([]map[string]interface{}, error) {
+	if len(messages) == 0 {
+		return nil, errors.New("messages: at least one message is required")
+	}
+	b := &contentBuilder{}
+	single := len(messages) == 1 && messages[0].Role == "user"
+
+	if !single {
+		b.marker(transcriptHeader)
+	}
+	for i, msg := range messages {
+		if msg.Role != "user" && msg.Role != "assistant" {
+			return nil, fmt.Errorf("messages.%d.role: must be \"user\" or \"assistant\"", i)
+		}
+		if !single {
+			if msg.Role == "assistant" {
+				b.marker("Assistant:")
+			} else {
+				b.marker("User:")
+			}
+		}
+		if err := addMessageContent(b, msg.Content); err != nil {
+			return nil, fmt.Errorf("messages.%d: %w", i, err)
+		}
+	}
+	if !single && messages[len(messages)-1].Role == "assistant" {
+		b.marker(prefillInstruction)
+	}
+	b.flush()
+
+	if b.items == 0 {
+		return nil, errors.New("messages: no usable content")
+	}
+	return b.blocks, nil
+}
+
+func addMessageContent(b *contentBuilder, content interface{}) error {
+	switch v := content.(type) {
+	case string:
+		b.text(v)
+		return nil
+	case []interface{}:
+		for j, item := range v {
+			block, ok := item.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("content.%d: expected an object", j)
+			}
+			if err := addContentBlock(b, block); err != nil {
+				return fmt.Errorf("content.%d: %w", j, err)
+			}
+		}
+		return nil
+	case nil:
+		return nil
+	default:
+		return errors.New("content: must be a string or an array of content blocks")
+	}
+}
+
+func addContentBlock(b *contentBuilder, block map[string]interface{}) error {
+	typ, _ := block["type"].(string)
+	switch typ {
+	case "text":
+		text, _ := block["text"].(string)
+		b.text(text)
+
+	case "image", "document":
+		src, ok := block["source"].(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("%s block requires a source", typ)
+		}
+		out := map[string]interface{}{"type": typ, "source": src}
+		if typ == "document" {
+			for _, k := range []string{"title", "context"} {
+				if s, ok := block[k].(string); ok && s != "" {
+					out[k] = s
+				}
+			}
+		}
+		b.block(out)
+
+	case "tool_use":
+		name, _ := block["name"].(string)
+		input := block["input"]
+		if input == nil {
+			input = map[string]interface{}{}
+		}
+		call, _ := json.Marshal(map[string]interface{}{"type": "tool_use", "name": name, "input": input})
+		b.text(string(call))
+
+	case "tool_result":
+		id, _ := block["tool_use_id"].(string)
+		label := "Tool result"
+		if isErr, _ := block["is_error"].(bool); isErr {
+			label = "Tool error"
+		}
+		switch c := block["content"].(type) {
+		case string:
+			b.text(fmt.Sprintf("[%s for %s]: %s", label, id, c))
+		case []interface{}:
+			b.text(fmt.Sprintf("[%s for %s]:", label, id))
+			for _, item := range c {
+				if inner, ok := item.(map[string]interface{}); ok {
+					if err := addContentBlock(b, inner); err != nil {
+						return err
+					}
+				}
+			}
+		default:
+			b.text(fmt.Sprintf("[%s for %s]: (empty)", label, id))
+		}
+
+	case "thinking", "redacted_thinking":
+		// Earlier thinking is not replayed; the CLI cannot accept signed
+		// thinking blocks inside a user turn.
+
+	default:
+		debugLog("Ignoring unsupported content block type %q", typ)
+	}
+	return nil
+}
+
+// buildStdinMessage encodes the CLI's stream-json user message (one JSON line).
+func buildStdinMessage(content []map[string]interface{}) ([]byte, error) {
+	line, err := json.Marshal(map[string]interface{}{
+		"type": "user",
+		"message": map[string]interface{}{
+			"role":    "user",
+			"content": content,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
+}

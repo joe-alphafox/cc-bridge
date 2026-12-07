@@ -3,81 +3,99 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
 
 func main() {
-	// Parse command-line flags
-	portFlag := flag.String("port", "", "Server port (default: 8321)")
-	hostFlag := flag.String("host", "", "Bind address (default: 0.0.0.0)")
+	portFlag := flag.String("port", "", "Server port (default: 8321, env CC_BRIDGE_PORT)")
+	hostFlag := flag.String("host", "", "Bind address (default: 127.0.0.1, env CC_BRIDGE_HOST)")
+	apiKeyFlag := flag.String("api-key", "", "Require this key in x-api-key or Authorization: Bearer (env CC_BRIDGE_API_KEY)")
+	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
+	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 4, env CC_BRIDGE_MAX_CONCURRENCY)")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
 	if *versionFlag {
-		log.Printf("CC Bridge %s", Version)
+		fmt.Printf("CC Bridge %s\n", Version)
 		os.Exit(0)
 	}
 
-	// Priority: flag > env var > default
-	port := "8321"
-	if *portFlag != "" {
-		port = *portFlag
-	} else if envPort := os.Getenv("CC_BRIDGE_PORT"); envPort != "" {
-		port = envPort
+	port := firstNonEmpty(*portFlag, os.Getenv("CC_BRIDGE_PORT"), "8321")
+	host := firstNonEmpty(*hostFlag, os.Getenv("CC_BRIDGE_HOST"), "127.0.0.1")
+	apiKey := firstNonEmpty(*apiKeyFlag, os.Getenv("CC_BRIDGE_API_KEY"))
+	allowNoAuth := *allowNoAuthFlag || os.Getenv("CC_BRIDGE_ALLOW_UNAUTHENTICATED") == "true"
+
+	maxConc := *maxConcFlag
+	if maxConc <= 0 {
+		maxConc, _ = strconv.Atoi(os.Getenv("CC_BRIDGE_MAX_CONCURRENCY"))
+	}
+	if maxConc <= 0 {
+		maxConc = 4
 	}
 
-	host := "0.0.0.0"
-	if *hostFlag != "" {
-		host = *hostFlag
-	} else if envHost := os.Getenv("CC_BRIDGE_HOST"); envHost != "" {
-		host = envHost
+	if apiKey == "" && !isLoopbackHost(host) {
+		if !allowNoAuth {
+			log.Fatalf("Refusing to listen on %s without an API key: anyone who can reach this port could use your Claude account. "+
+				"Set --api-key / CC_BRIDGE_API_KEY, bind to 127.0.0.1, or pass --allow-unauthenticated if you really mean it.", host)
+		}
+		log.Printf("WARNING: listening on %s without authentication", host)
 	}
 
-	addr := host + ":" + port
+	workDir, err := os.MkdirTemp("", "ccbridge-work-*")
+	if err != nil {
+		log.Fatalf("Cannot create working directory: %v", err)
+	}
+	defer os.RemoveAll(workDir)
 
-	// Set up routes
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/messages", handleMessages)
-	mux.HandleFunc("/health", handleHealth)
+	srv := newServer(Config{
+		CLIPath:        getEnvOrDefault("CLAUDE_CLI_PATH", "claude"),
+		CLITimeout:     getEnvDuration("CLAUDE_CLI_TIMEOUT", 0),
+		WorkDir:        workDir,
+		MaxConcurrency: maxConc,
+		APIKey:         apiKey,
+		ModelMode:      getEnvOrDefault("CC_BRIDGE_MODEL_MODE", "passthrough"),
+	})
 
-	// Create server
+	addr := net.JoinHostPort(host, port)
 	server := &http.Server{
-		Addr:         addr,
-		Handler:      loggingMiddleware(mux),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 10 * time.Minute, // Long timeout for streaming
-		IdleTimeout:  60 * time.Second,
+		Addr:              addr,
+		Handler:           loggingMiddleware(srv.routes()),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute, // large base64 image/PDF bodies
+		IdleTimeout:       60 * time.Second,
+		// No WriteTimeout: long generations and streams are bounded by
+		// CLAUDE_CLI_TIMEOUT and by the client's own connection instead.
 	}
 
-	// Graceful shutdown
-	done := make(chan bool, 1)
+	done := make(chan struct{})
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
 		<-quit
 		log.Println("Server is shutting down...")
-
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-
 		server.SetKeepAlivesEnabled(false)
 		if err := server.Shutdown(ctx); err != nil {
-			log.Fatalf("Could not gracefully shutdown: %v", err)
+			log.Printf("Could not gracefully shutdown: %v", err)
 		}
 		close(done)
 	}()
 
-	// Start server
-	log.Printf("CC Bridge %s starting on %s", Version, addr)
+	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		os.RemoveAll(workDir)
 		log.Fatalf("Server error: %v", err)
 	}
 
@@ -85,26 +103,51 @@ func main() {
 	log.Println("Server stopped")
 }
 
-// loggingMiddleware logs incoming requests
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func getEnvOrDefault(key, defaultVal string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
+	}
+	return defaultVal
+}
+
+func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
+	if val := os.Getenv(key); val != "" {
+		if d, err := time.ParseDuration(val); err == nil {
+			return d
+		}
+	}
+	return defaultVal
+}
+
+// isLoopbackHost reports whether host only accepts local connections.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// loggingMiddleware logs incoming requests.
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-
-		// Wrap response writer to capture status code
 		wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-
 		next.ServeHTTP(wrapped, r)
-
-		log.Printf("%s %s %d %v",
-			r.Method,
-			r.URL.Path,
-			wrapped.statusCode,
-			time.Since(start),
-		)
+		log.Printf("%s %s %d %v", r.Method, r.URL.Path, wrapped.statusCode, time.Since(start))
 	})
 }
 
-// responseWriter wraps http.ResponseWriter to capture status code
+// responseWriter wraps http.ResponseWriter to capture the status code.
 type responseWriter struct {
 	http.ResponseWriter
 	statusCode int
@@ -115,7 +158,7 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-// Flush implements http.Flusher for SSE streaming support
+// Flush implements http.Flusher for SSE streaming support.
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
