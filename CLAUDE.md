@@ -43,7 +43,9 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 | `src/session.go` | Native mode: API messages → Claude Code session file (resumed with `--resume`) |
 | `src/mcp.go` | Client tools as an SDK MCP server (answers the CLI's `control_request`s); tool renames |
 | `src/websearch.go` | Web search server tool via the CLI's own WebSearch tool |
-| `src/selfcheck.go` | Startup check: CLI version, required flags, login |
+| `src/selfcheck.go` | Periodic check: CLI version, required flags, login (`/health` 503 while failing) |
+| `src/stats.go` | Per-request usage log line, totals on `/stats` (`meter` sink records usage) |
+| `src/tempdirs.go` | Per-process temp dirs `$TMPDIR/ccbridge-<uid>/<pid>-*`; dead instances cleaned at start |
 | `src/content.go` | Legacy mode: messages → one user turn (transcript); relay notice; system messages |
 | `src/relay.go` | Relays upstream stream events; `collector` builds a full response; `emitFullMessage` replays one as SSE |
 | `src/streaming.go` | `sseSink` (lazy headers, so pre-output errors are normal HTTP errors) and `toolStreamer` (legacy) |
@@ -64,6 +66,7 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 - **Tool emulation** (legacy): tool definitions go into the system prompt; the model replies with `{"type":"tool_use",...}` JSON, converted to `tool_use` blocks (`applyToolEmulation`). `tool_choice` `any`/`tool` add a JSON schema. If the model calls a client tool natively, the relay forwards it as `tool_use` and stops the CLI. Replies may be `text + tool call JSON` (one call per line): `extractToolCalls` splits them into text and `tool_use` blocks. When streaming, `toolStreamer` streams text live, holds back anything that could start a tool call (`{`, `[`, backtick) until it is clear, and captures the rest of the block once a `"type":"tool_use"` marker appears.
 - **Claude Code clients**: `system`-role messages inside `messages` are merged into the system prompt (`splitSystemMessages`). The CLI always injects its own environment (cwd, scratchpad, platform, account email) even with `--system-prompt`; `relayNotice` (end of the system prompt) and the host note (end of the last user message) tell the model these describe the bridge host.
 - **Models API**: `GET /v1/models[/{id}]` sends the SDK `initialize` control request (`{"type":"control_request","request":{"subtype":"initialize"}}`) to the CLI and maps `response.models` (one entry per `resolvedModel`, picker values become `aliases`). No model call is made. The response also contains account details; never expose them.
+- **Operations**: every request ends with a `Request ok|error|cancelled|overloaded` log line (mode, model, client session prefix, stop, input/cache read/cache write/output tokens, duration) and is added to the `/stats` totals. `acquire` waits at most `QueueTimeout`, then returns `errOverloaded` (529). The self-check runs at start and every `CC_BRIDGE_SELFCHECK_INTERVAL`; it bypasses the slot limit and the models cache. Removing a dead instance also removes the CLI's scratch dir for its cwd (`$TMPDIR/claude-<uid>/<sanitized cwd>`).
 - **Security**: default bind `127.0.0.1`; non-loopback requires `--api-key` unless `--allow-unauthenticated`. Request bodies are capped at 100 MB. At most `--max-concurrency` CLI processes run; the CLI is tied to the request context and is terminated when the client disconnects.
 
 ## Testing
@@ -94,6 +97,8 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` or `alias` |
 | `CC_BRIDGE_TOOL_MODE` | `native` | `native` or `emulate` (prompt-based tools for every request) |
 | `CC_BRIDGE_MODELS_TTL` | `10m` | `/v1/models` cache lifetime |
+| `CC_BRIDGE_QUEUE_TIMEOUT` | `60s` | Max wait for a CLI slot, then 529 `overloaded_error` |
+| `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | Self-check period (`0`: startup only) |
 | `CC_BRIDGE_DEBUG` | `false` | Debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | CLI path |
 | `CLAUDE_CLI_TIMEOUT` | none | Per-request CLI timeout (e.g. `10m`) |

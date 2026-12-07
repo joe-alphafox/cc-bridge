@@ -22,6 +22,7 @@ type fakeCLI struct {
 	envFile string
 	session string
 	envAll  string
+	server  *server
 }
 
 func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI {
@@ -51,7 +52,8 @@ func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI
 	for _, m := range cfgMods {
 		m(&cfg)
 	}
-	f.srv = httptest.NewServer(newServer(cfg).routes())
+	f.server = newServer(cfg)
+	f.srv = httptest.NewServer(f.server.routes())
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -531,10 +533,22 @@ func TestMessages_BadRequests(t *testing.T) {
 }
 
 func TestHandleHealth(t *testing.T) {
-	rec := httptest.NewRecorder()
-	handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if rec.Code != http.StatusOK || rec.Body.String() != "OK" {
-		t.Errorf("health = %d %q", rec.Code, rec.Body.String())
+	s := newServer(Config{})
+	health := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		return rec
+	}
+	if rec := health(); rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+		t.Errorf("health before self-check = %d %q", rec.Code, rec.Body.String())
+	}
+	s.setCheck(checkResult{OK: false, Error: "CLI gone", CheckedAt: time.Now()})
+	if rec := health(); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "CLI gone") {
+		t.Errorf("health after failed check = %d %q (details belong on /stats)", rec.Code, rec.Body.String())
+	}
+	s.setCheck(checkResult{OK: true, CheckedAt: time.Now()})
+	if rec := health(); rec.Code != http.StatusOK {
+		t.Errorf("health after recovery = %d", rec.Code)
 	}
 }
 

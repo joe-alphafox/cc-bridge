@@ -49,16 +49,11 @@ func main() {
 		log.Printf("WARNING: listening on %s without authentication", host)
 	}
 
-	workDir, err := os.MkdirTemp("", "ccbridge-work-*")
+	instanceDir, workDir, sessionDir, err := instanceDirs(instanceBase())
 	if err != nil {
-		log.Fatalf("Cannot create working directory: %v", err)
+		log.Fatalf("Cannot create temp directories: %v", err)
 	}
-	defer os.RemoveAll(workDir)
-	sessionDir, err := os.MkdirTemp("", "ccbridge-sessions-*")
-	if err != nil {
-		log.Fatalf("Cannot create session directory: %v", err)
-	}
-	defer os.RemoveAll(sessionDir)
+	defer removeInstance(instanceDir)
 
 	srv := newServer(Config{
 		CLIPath:        getEnvOrDefault("CLAUDE_CLI_PATH", "claude"),
@@ -70,15 +65,12 @@ func main() {
 		ModelsTTL:      getEnvDuration("CC_BRIDGE_MODELS_TTL", 10*time.Minute),
 		SessionDir:     sessionDir,
 		ToolMode:       getEnvOrDefault("CC_BRIDGE_TOOL_MODE", "native"),
+		QueueTimeout:   getEnvDuration("CC_BRIDGE_QUEUE_TIMEOUT", 60*time.Second),
 	})
 
-	go func() {
-		if summary, err := srv.selfCheck(context.Background()); err != nil {
-			log.Printf("SELF-CHECK FAILED: %v", err)
-		} else {
-			log.Printf("Self-check OK: %s", summary)
-		}
-	}()
+	checkCtx, stopChecks := context.WithCancel(context.Background())
+	defer stopChecks()
+	go srv.selfCheckLoop(checkCtx, getEnvDuration("CC_BRIDGE_SELFCHECK_INTERVAL", time.Hour))
 
 	addr := net.JoinHostPort(host, port)
 	server := &http.Server{
@@ -111,8 +103,7 @@ func main() {
 	log.Printf("Debug mode: %v", debugMode)
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		os.RemoveAll(workDir)
-		os.RemoveAll(sessionDir)
+		removeInstance(instanceDir)
 		log.Fatalf("Server error: %v", err)
 	}
 

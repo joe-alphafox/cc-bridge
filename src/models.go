@@ -161,6 +161,25 @@ func (s *server) models(ctx context.Context) ([]ModelInfo, error) {
 	return c.models, nil
 }
 
+// refreshModels fetches the model list now, without the cache, the stale
+// fallback or the concurrency limit (the self-check must work, and report
+// failures, even when the bridge is busy).
+func (s *server) refreshModels(ctx context.Context) ([]ModelInfo, error) {
+	entries, err := fetchCLIModels(ctx, s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	list := buildModelList(entries)
+	if len(list) == 0 {
+		return nil, errors.New("the CLI returned no models")
+	}
+	c := &s.catalog
+	c.mu.Lock()
+	c.models, c.fetched = list, time.Now()
+	c.mu.Unlock()
+	return list, nil
+}
+
 // findModel matches a model ID or alias, case-insensitively.
 func findModel(models []ModelInfo, id string) (ModelInfo, bool) {
 	for _, m := range models {

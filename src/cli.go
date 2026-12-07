@@ -28,6 +28,7 @@ type Config struct {
 	ModelsTTL      time.Duration // how long the /v1/models list is cached
 	SessionDir     string        // where per-request session files are written
 	ToolMode       string        // "native" (default) or "emulate"
+	QueueTimeout   time.Duration // longest wait for a free CLI slot before 529 overloaded_error
 }
 
 // runSpec describes one CLI invocation.

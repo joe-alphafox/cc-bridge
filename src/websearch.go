@@ -70,12 +70,18 @@ func (s *server) handleWebSearch(w http.ResponseWriter, r *http.Request, req Ant
 	spec.BuiltinTools = []string{"WebSearch"}
 
 	ctx := r.Context()
-	if err := s.acquire(ctx); err != nil {
+	rec := newRequestRecord(r, req)
+	rec.mode = "websearch"
+	defer func() { s.finishRequest(ctx, rec, err) }()
+
+	if err = s.acquire(ctx); err != nil {
+		s.writeAcquireError(w, ctx, err)
 		return
 	}
 	defer s.release()
 
-	resp, err := runWebSearch(ctx, s.cfg, spec)
+	var resp *AnthropicResponse
+	resp, err = runWebSearch(ctx, s.cfg, spec)
 	if err != nil && fallback != "" && fallback != spec.Model && isModelNotFound(err) {
 		log.Printf("Model %q not available, retrying with %q", spec.Model, fallback)
 		spec.Model = fallback
@@ -89,8 +95,9 @@ func (s *server) handleWebSearch(w http.ResponseWriter, r *http.Request, req Ant
 		}
 		return
 	}
+	rec.observeResponse(resp)
 	if req.Stream {
-		if err := emitFullMessage(newSSESink(w), resp); err != nil {
+		if err = emitFullMessage(newSSESink(w), resp); err != nil {
 			s.logRunError(ctx, err)
 		}
 		return

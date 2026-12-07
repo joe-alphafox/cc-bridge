@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"os/exec"
 	"strings"
 	"time"
@@ -41,9 +42,47 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 	if len(missing) > 0 {
 		return "", fmt.Errorf("Claude CLI %s lacks flags the bridge needs: %s", strings.TrimSpace(string(version)), strings.Join(missing, " "))
 	}
-	models, err := s.models(ctx)
+	models, err := s.refreshModels(ctx)
 	if err != nil {
 		return "", fmt.Errorf("Claude CLI %s cannot list models (logged in?): %v", strings.TrimSpace(string(version)), err)
 	}
 	return fmt.Sprintf("Claude CLI %s, %d models available", strings.TrimSpace(string(version)), len(models)), nil
+}
+
+// runSelfCheck runs the self-check, logs and stores the result (served on
+// /stats; /health turns 503 while it fails).
+func (s *server) runSelfCheck(ctx context.Context) {
+	summary, err := s.selfCheck(ctx)
+	if ctx.Err() != nil {
+		return // shutting down
+	}
+	res := checkResult{OK: err == nil, Summary: summary, CheckedAt: time.Now()}
+	prev := s.lastCheck()
+	if err != nil {
+		res.Error = err.Error()
+		log.Printf("SELF-CHECK FAILED: %v", err)
+	} else if prev == nil || !prev.OK {
+		log.Printf("Self-check OK: %s", summary)
+	} else {
+		debugLog("Self-check OK: %s", summary)
+	}
+	s.setCheck(res)
+}
+
+// selfCheckLoop runs the self-check now and then every interval (0: once).
+func (s *server) selfCheckLoop(ctx context.Context, interval time.Duration) {
+	s.runSelfCheck(ctx)
+	if interval <= 0 {
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.runSelfCheck(ctx)
+		}
+	}
 }
