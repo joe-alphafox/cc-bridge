@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 var debugMode = os.Getenv("CC_BRIDGE_DEBUG") == "true"
@@ -25,13 +26,17 @@ func debugLog(format string, args ...interface{}) {
 }
 
 type server struct {
-	cfg Config
-	sem chan struct{}
+	cfg     Config
+	sem     chan struct{}
+	catalog modelCatalog
 }
 
 func newServer(cfg Config) *server {
 	if cfg.MaxConcurrency <= 0 {
 		cfg.MaxConcurrency = 4
+	}
+	if cfg.ModelsTTL <= 0 {
+		cfg.ModelsTTL = 10 * time.Minute
 	}
 	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency)}
 }
@@ -39,6 +44,8 @@ func newServer(cfg Config) *server {
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/messages", s.requireAuth(http.HandlerFunc(s.handleMessages)))
+	mux.Handle("/v1/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
+	mux.Handle("/v1/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.HandleFunc("/health", handleHealth)
 	return mux
 }

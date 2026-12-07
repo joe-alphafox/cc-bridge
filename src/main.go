@@ -62,6 +62,7 @@ func main() {
 		MaxConcurrency: maxConc,
 		APIKey:         apiKey,
 		ModelMode:      getEnvOrDefault("CC_BRIDGE_MODEL_MODE", "passthrough"),
+		ModelsTTL:      getEnvDuration("CC_BRIDGE_MODELS_TTL", 10*time.Minute),
 	})
 
 	addr := net.JoinHostPort(host, port)

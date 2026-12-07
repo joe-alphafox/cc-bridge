@@ -43,6 +43,7 @@ One request = one CLI process = one assistant message. The bridge stops the CLI 
 | `src/relay.go` | Relays upstream stream events; `collector` builds a full response; `emitFullMessage` replays one as SSE |
 | `src/streaming.go` | `sseSink` (lazy headers, so pre-output errors are normal HTTP errors) and `toolGate` |
 | `src/tools.go` | Tool-use emulation prompt, tool-call parsing, IDs |
+| `src/models.go` | `/v1/models` from the CLI's `initialize` control response (cached, paginated) |
 | `src/types.go` | Request/response types |
 
 ### Key behaviours
@@ -52,6 +53,7 @@ One request = one CLI process = one assistant message. The bridge stops the CLI 
 - **Thinking**: `thinking.budget_tokens` / `output_config.effort` → `--effort`. Thinking blocks are forwarded only if the client enabled thinking. The CLI omits thinking text (empty `thinking`, real `signature`).
 - **Structured output** (`schemaMode`): the CLI implements `--json-schema` with an internal `StructuredOutput` tool. The relay turns that tool call into a text block, buffers per attempt, and commits once the CLI's `tool_result` says it was accepted. If the model answers in plain text first, the CLI re-prompts it; the bridge waits.
 - **Tool emulation**: tool definitions go into the system prompt; the model replies with `{"type":"tool_use",...}` JSON, converted to `tool_use` blocks (`applyToolEmulation`). `tool_choice` `any`/`tool` add a JSON schema. If the model calls a client tool natively, the relay forwards it as `tool_use` and stops the CLI. When streaming, `toolGate` streams plain-text replies live and buffers replies that start like JSON.
+- **Models API**: `GET /v1/models[/{id}]` sends the SDK `initialize` control request (`{"type":"control_request","request":{"subtype":"initialize"}}`) to the CLI and maps `response.models` (one entry per `resolvedModel`, picker values become `aliases`). No model call is made. The response also contains account details; never expose them.
 - **Security**: default bind `127.0.0.1`; non-loopback requires `--api-key` unless `--allow-unauthenticated`. Request bodies are capped at 100 MB. At most `--max-concurrency` CLI processes run; the CLI is tied to the request context and is terminated when the client disconnects.
 
 ## Testing
@@ -80,6 +82,7 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 | `--allow-unauthenticated` / `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Allow non-loopback bind without a key |
 | `--max-concurrency` / `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Concurrent CLI processes |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` or `alias` |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | `/v1/models` cache lifetime |
 | `CC_BRIDGE_DEBUG` | `false` | Debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | CLI path |
 | `CLAUDE_CLI_TIMEOUT` | none | Per-request CLI timeout (e.g. `10m`) |

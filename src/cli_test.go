@@ -12,6 +12,7 @@ func TestResolveModel(t *testing.T) {
 		model, mode, primary, fallback string
 	}{
 		{"haiku", "passthrough", "haiku", ""},
+		{"default", "passthrough", "default", ""},
 		{"Fable", "passthrough", "fable", ""},
 		{"claude-fable-5-2", "passthrough", "claude-fable-5-2", "fable"},
 		{"claude-opus-5-5", "passthrough", "claude-opus-5-5", "opus"},

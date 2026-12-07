@@ -531,3 +531,157 @@ func TestMessages_StructuredOutputAfterPlainTextReply(t *testing.T) {
 		t.Errorf("usage should cover both API calls: %+v", msg.Usage)
 	}
 }
+
+func (f *fakeCLI) get(path string, headers ...string) *http.Response {
+	f.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, f.srv.URL+path, nil)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		f.t.Fatalf("request failed: %v", err)
+	}
+	f.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+type modelList struct {
+	Data    []ModelInfo `json:"data"`
+	HasMore bool        `json:"has_more"`
+	FirstID *string     `json:"first_id"`
+	LastID  *string     `json:"last_id"`
+}
+
+func decodeModels(t *testing.T, resp *http.Response) modelList {
+	t.Helper()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	var l modelList
+	if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestModels_List(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	l := decodeModels(t, f.get("/v1/models?limit=100"))
+
+	var ids []string
+	for _, m := range l.Data {
+		ids = append(ids, m.ID)
+		if m.Type != "model" || m.DisplayName == "" || m.CreatedAt == "" {
+			t.Errorf("incomplete model object: %+v", m)
+		}
+		if _, err := time.Parse(time.RFC3339, m.CreatedAt); err != nil {
+			t.Errorf("created_at %q is not RFC 3339", m.CreatedAt)
+		}
+	}
+	want := []string{"claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"}
+	if len(ids) < len(want) || strings.Join(ids[:len(want)], ",") != strings.Join(want, ",") {
+		t.Errorf("ids = %v", ids)
+	}
+	if len(ids) != 13 || l.HasMore {
+		t.Errorf("expected 13 unique models without more pages, got %d (has_more %v)", len(ids), l.HasMore)
+	}
+	opus := l.Data[0]
+	if opus.DisplayName != "Opus 5.5" || strings.Join(opus.Aliases, ",") != "default,opus" || len(opus.SupportedEffortLevels) == 0 {
+		t.Errorf("opus entry = %+v", opus)
+	}
+	for _, m := range l.Data {
+		if m.ID == "claude-haiku-4-5-20251001" && m.CreatedAt != "2025-10-01T00:00:00Z" {
+			t.Errorf("dated id created_at = %q", m.CreatedAt)
+		}
+	}
+	if *l.FirstID != "claude-opus-5-5" || *l.LastID != ids[len(ids)-1] {
+		t.Errorf("first/last = %v/%v", *l.FirstID, *l.LastID)
+	}
+
+	// Cached: a second request does not start the CLI again.
+	decodeModels(t, f.get("/v1/models"))
+	if n := len(f.calls()); n != 1 {
+		t.Errorf("CLI started %d times, want 1 (cache)", n)
+	}
+	if args := f.calls()[0]; strings.Contains(args, "--model") || !strings.Contains(args, "--safe-mode") {
+		t.Errorf("args = %s", args)
+	}
+	if !strings.Contains(string(mustRead(t, f.stdin)), `"subtype":"initialize"`) {
+		t.Errorf("initialize request not sent")
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestModels_Pagination(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	p1 := decodeModels(t, f.get("/v1/models?limit=5"))
+	if len(p1.Data) != 5 || !p1.HasMore {
+		t.Fatalf("page 1 = %d items, has_more %v", len(p1.Data), p1.HasMore)
+	}
+	p2 := decodeModels(t, f.get("/v1/models?limit=5&after_id="+*p1.LastID))
+	if p2.Data[0].ID == p1.Data[4].ID || !p2.HasMore {
+		t.Errorf("page 2 = %+v", p2)
+	}
+	back := decodeModels(t, f.get("/v1/models?limit=5&before_id="+*p2.FirstID))
+	if *back.FirstID != *p1.FirstID || back.HasMore {
+		t.Errorf("before_id page = %+v", back)
+	}
+	for _, q := range []string{"limit=0", "limit=abc", "after_id=nope", "after_id=a&before_id=b"} {
+		if resp := f.get("/v1/models?" + q); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d", q, resp.StatusCode)
+		}
+	}
+}
+
+func TestModels_GetByIDOrAlias(t *testing.T) {
+	f := newFakeCLI(t, "models.jsonl")
+	for path, want := range map[string]string{
+		"/v1/models/claude-fable-5-2": "claude-fable-5-2",
+		"/v1/models/haiku":            "claude-haiku-5-5",
+		"/v1/models/default":          "claude-opus-5-5",
+	} {
+		var m ModelInfo
+		resp := f.get(path)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", path, resp.StatusCode)
+		}
+		json.NewDecoder(resp.Body).Decode(&m)
+		if m.ID != want {
+			t.Errorf("%s -> %q, want %q", path, m.ID, want)
+		}
+	}
+	resp := f.get("/v1/models/claude-nope")
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusNotFound || e.Error.Type != "not_found_error" {
+		t.Errorf("unknown model: %d %+v", resp.StatusCode, e)
+	}
+}
+
+func TestModels_AuthAndErrors(t *testing.T) {
+	f := newFakeCLI(t, "models_error.jsonl", func(c *Config) { c.APIKey = "secret" })
+	if resp := f.get("/v1/models"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("no key: status = %d", resp.StatusCode)
+	}
+	resp := f.get("/v1/models", "x-api-key", "secret")
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(e.Error.Message, "not logged in") {
+		t.Errorf("CLI error: %d %+v", resp.StatusCode, e)
+	}
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/models", nil)
+	req.Header.Set("x-api-key", "secret")
+	if r, _ := http.DefaultClient.Do(req); r.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST status = %d", r.StatusCode)
+	}
+}

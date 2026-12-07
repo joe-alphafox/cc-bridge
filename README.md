@@ -283,6 +283,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
 | `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` (exact model IDs, alias fallback) or `alias` |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | Cache lifetime of the `/v1/models` list |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -358,6 +359,7 @@ make test-integration
 | Extended thinking | ✅ | Real thinking blocks (text is omitted by the CLI); effort via `--effort` |
 | `max_tokens` | ✅ | Enforced, returns `stop_reason: "max_tokens"` |
 | All models | ✅ | Exact model IDs passed through, alias fallback for retired IDs |
+| Models API | ✅ | `GET /v1/models` and `/v1/models/{id}`: the models your login can pick, from the CLI |
 
 ### CLI Limitation: Sampling Parameters
 

@@ -24,7 +24,8 @@ type Config struct {
 	WorkDir        string        // empty directory the CLI runs in
 	MaxConcurrency int
 	APIKey         string
-	ModelMode      string // "passthrough" (default) or "alias"
+	ModelMode      string        // "passthrough" (default) or "alias"
+	ModelsTTL      time.Duration // how long the /v1/models list is cached
 }
 
 // runSpec describes one CLI invocation.
@@ -42,23 +43,11 @@ func buildCLIArgs(spec runSpec) []string {
 	args := []string{
 		"-p",
 		"--model", spec.Model,
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--verbose", // required by stream-json output
 		"--include-partial-messages",
 		// Replace (not append to) Claude Code's own system prompt.
 		"--system-prompt", spec.System,
-		// No built-in tools: client tools are emulated, never executed locally.
-		"--tools", "",
-		// Isolation from the host's Claude Code customizations.
-		"--setting-sources", "",
-		"--strict-mcp-config",
-		"--disable-slash-commands",
-		"--safe-mode",
-		"--no-session-persistence",
-		// Anything that would ask for permission is denied.
-		"--permission-mode", "dontAsk",
 	}
+	args = append(args, baseCLIArgs()...)
 	if spec.Effort != "" {
 		args = append(args, "--effort", spec.Effort)
 	}
@@ -70,8 +59,27 @@ func buildCLIArgs(spec runSpec) []string {
 	return args
 }
 
+// baseCLIArgs are the stream-json I/O and isolation flags used for every run.
+func baseCLIArgs() []string {
+	return []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose", // required by stream-json output
+		// No built-in tools: client tools are emulated, never executed locally.
+		"--tools", "",
+		// Isolation from the host's Claude Code customizations.
+		"--setting-sources", "",
+		"--strict-mcp-config",
+		"--disable-slash-commands",
+		"--safe-mode",
+		"--no-session-persistence",
+		// Anything that would ask for permission is denied.
+		"--permission-mode", "dontAsk",
+	}
+}
+
 // Model aliases understood by the CLI.
-var cliModelAliases = map[string]bool{"fable": true, "opus": true, "sonnet": true, "haiku": true}
+var cliModelAliases = map[string]bool{"default": true, "fable": true, "opus": true, "sonnet": true, "haiku": true}
 
 // familyAlias returns the CLI alias for the model family named in model, or "".
 func familyAlias(model string) string {
@@ -200,6 +208,7 @@ type cliLine struct {
 	Error             json.RawMessage `json:"error"`
 	IsAPIErrorMessage bool            `json:"is_api_error_message"`
 	StopReason        string          `json:"stop_reason"`
+	Response          json.RawMessage `json:"response"` // control_response payload
 }
 
 // resultError converts an is_error result line into an apiError.
@@ -229,6 +238,15 @@ type cliProcess struct {
 // startCLI launches the CLI for spec. The process is tied to ctx: when the
 // client goes away, the CLI is terminated.
 func startCLI(ctx context.Context, cfg Config, spec runSpec) (*cliProcess, error) {
+	var env []string
+	if spec.MaxTokens > 0 {
+		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
+	}
+	return startProcess(ctx, cfg, buildCLIArgs(spec), env, spec.Stdin)
+}
+
+// startProcess launches the CLI with args, extra environment and stdin.
+func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdin []byte) (*cliProcess, error) {
 	var cancel context.CancelFunc
 	if cfg.CLITimeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, cfg.CLITimeout)
@@ -236,14 +254,10 @@ func startCLI(ctx context.Context, cfg Config, spec runSpec) (*cliProcess, error
 		ctx, cancel = context.WithCancel(ctx)
 	}
 
-	args := buildCLIArgs(spec)
 	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
 	cmd.Dir = cfg.WorkDir
-	cmd.Stdin = bytes.NewReader(spec.Stdin)
-	cmd.Env = os.Environ()
-	if spec.MaxTokens > 0 {
-		cmd.Env = append(cmd.Env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
-	}
+	cmd.Stdin = bytes.NewReader(stdin)
+	cmd.Env = append(os.Environ(), extraEnv...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
 

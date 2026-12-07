@@ -309,3 +309,24 @@ func tinyPDF(text string) []byte {
 	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
 	return out.Bytes()
 }
+
+func TestIntegration_Models(t *testing.T) {
+	srv := newRealServer(t)
+	resp, err := http.Get(srv.URL + "/v1/models?limit=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Data []ModelInfo `json:"data"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&list) != nil || len(list.Data) == 0 {
+		t.Fatalf("status %d, models %v", resp.StatusCode, list.Data)
+	}
+	for _, m := range list.Data {
+		t.Logf("%-28s %-12s aliases=%v", m.ID, m.DisplayName, m.Aliases)
+	}
+	if _, ok := findModel(list.Data, "haiku"); !ok {
+		t.Error("haiku alias not listed")
+	}
+}

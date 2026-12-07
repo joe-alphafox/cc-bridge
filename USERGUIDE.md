@@ -139,6 +139,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_ALLOW_UNAUTHENTICATED` | `false` | Same as `--allow-unauthenticated` |
 | `CC_BRIDGE_MAX_CONCURRENCY` | `4` | Same as `--max-concurrency` |
 | `CC_BRIDGE_MODEL_MODE` | `passthrough` | `passthrough` sends the exact model ID to the CLI; `alias` maps it to `fable`/`opus`/`sonnet`/`haiku` |
+| `CC_BRIDGE_MODELS_TTL` | `10m` | How long the `/v1/models` list is cached |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -251,6 +252,12 @@ curl -N http://localhost:8321/v1/messages \
 
 Any model your Claude Code login can use works. The exact model ID you send (for example `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) is passed to the CLI as-is, and the response reports the model that actually answered. You can also send the CLI aliases `fable`, `opus`, `sonnet` and `haiku`.
 
+To see which models are available, call `GET /v1/models` (works with `client.models.list()` in the SDKs). The list comes from the Claude Code CLI's own model picker for your login, so it shows exactly what you can select; listing makes no model call and uses no quota. Besides the standard fields (`id`, `display_name`, `created_at`), each entry has `description`, `aliases` and `supported_effort_levels`. The CLI does not report release dates, so `created_at` is taken from dated IDs (e.g. `…-20251001`) and is `1970-01-01T00:00:00Z` otherwise.
+
+```bash
+curl http://localhost:8321/v1/models -H "x-api-key: $KEY"
+```
+
 If the CLI does not know an ID (for example a retired model such as `claude-3-5-haiku-20241022`), CC-Bridge retries once with the alias of the same family. Names that are not Claude model IDs (e.g. `gpt-4o`) are mapped to `sonnet`. Set `CC_BRIDGE_MODEL_MODE=alias` to always map to family aliases, as older versions did.
 
 ### Request Parameters
@@ -360,6 +367,8 @@ message = client.messages.create(
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
+| `/v1/models` | GET | List the models your Claude Code login can use (`limit`, `after_id`, `before_id`) |
+| `/v1/models/{model_id}` | GET | Get one model by ID or alias (e.g. `opus`, `haiku`) |
 | `/health` | GET | Health check |
 
 ### Tool Use Support
