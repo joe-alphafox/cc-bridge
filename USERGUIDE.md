@@ -369,6 +369,7 @@ message = client.messages.create(
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
 | `/v1/models` | GET | List the models your Claude Code login can use (`limit`, `after_id`, `before_id`) |
 | `/v1/models/{model_id}` | GET | Get one model by ID or alias (e.g. `opus`, `haiku`) |
+| `/models`, `/models/{model_id}` | GET | Same as above, without the `/v1` prefix |
 | `/health` | GET | Health check |
 
 ### Tool Use Support
@@ -418,7 +419,21 @@ const result = await client.messages.create({
 
 **How it works:** CC-Bridge injects your tool schemas into the system prompt and instructs Claude to output tool calls in Anthropic's native JSON format. If Claude calls one of your tools natively instead, that call is passed through as a `tool_use` block too. Tools are never executed on the bridge machine: the CLI runs with no built-in tools at all, and Anthropic-defined tools such as `bash_20250124` or `text_editor_20250728` are emulated like any other client tool.
 
-When streaming, a plain-text reply is streamed as it is generated; a reply that turns out to be a tool call is collected and sent as `tool_use` blocks.
+A reply may contain a short message followed by one or more tool calls; the message becomes a `text` block and each call a `tool_use` block. When streaming, text is streamed as it is generated; once a tool call starts, it is collected and sent as `tool_use` blocks.
+
+#### Using CC-Bridge as the backend of Claude Code
+
+Claude Code on another machine can use CC-Bridge as its API:
+
+```bash
+export ANTHROPIC_BASE_URL=http://<bridge-host>:8321
+export ANTHROPIC_AUTH_TOKEN=<bridge api key>
+claude
+```
+
+Claude Code's tools (Bash, Read, Edit, Write, ...) run on the client machine, as with the real API. `system`-role messages that Claude Code sends inside `messages` are merged into the system prompt.
+
+The Claude CLI on the bridge machine adds a few details about its own environment to every request (working directory, platform, date, and the bridge account's email address). CC-Bridge cannot remove them, so it tells the model that these describe the bridge host and must not be used or revealed; the client's own environment (from Claude Code's system prompt) applies. Treat the bridge account's email as visible to the model.
 
 **Note:** Each tool call round-trip requires a separate CLI invocation (a second or two of overhead).
 

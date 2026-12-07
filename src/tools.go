@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"io"
+	"regexp"
 	"strings"
 )
 
@@ -109,8 +109,6 @@ When using a tool, you MUST output EXACTLY this JSON structure:
 
 Valid tool names: %s
 
-To call several tools at once, output a JSON array of such objects.
-
 Example for a tool named "get_weather" with parameter "location":
 {"type":"tool_use","name":"get_weather","input":{"location":"Tokyo"}}`, string(toolsJSON), toolNamesList)
 
@@ -139,20 +137,20 @@ MANDATORY REQUIREMENT:
 			toolPrompt += `
 
 Rules:
-1. If a tool is needed, output ONLY the JSON object (no text, no code blocks)
-2. If you can answer without tools, respond with normal text
-3. Never mix tool calls with text in the same response
-4. Stop immediately after the JSON object`
+1. To call a tool, output the JSON object as plain text (no code block). A short message before it is fine.
+2. To call several tools at once, put one JSON object per line.
+3. Stop immediately after the last JSON object: the tool results will be sent back to you.
+4. If you can answer without tools, respond with normal text.`
 		}
 	} else {
 		// Default behavior (auto)
 		toolPrompt += `
 
 Rules:
-1. If a tool is needed, output ONLY the JSON object (no text, no code blocks)
-2. If you can answer without tools, respond with normal text
-3. Never mix tool calls with text in the same response
-4. Stop immediately after the JSON object`
+1. To call a tool, output the JSON object as plain text (no code block). A short message before it is fine.
+2. To call several tools at once, put one JSON object per line.
+3. Stop immediately after the last JSON object: the tool results will be sent back to you.
+4. If you can answer without tools, respond with normal text.`
 	}
 
 	if existingSystem != "" {
@@ -161,56 +159,125 @@ Rules:
 	return toolPrompt
 }
 
-// ParseToolCalls checks if response contains tool calls and extracts them
+// ParseToolCalls reports whether response consists only of tool calls
+// (optionally fenced) and extracts them.
 func ParseToolCalls(response string) ([]ParsedToolCall, string, bool) {
-	trimmed := stripCodeFence(strings.TrimSpace(response))
-
-	// Quick check: tool calls must start with { or [
-	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+	before, calls, after, ok := extractToolCalls(response)
+	if !ok || strings.TrimSpace(before) != "" || strings.TrimSpace(after) != "" {
 		return nil, response, false
 	}
+	return calls, "", true
+}
 
-	// Accept one object, an array, or several objects/arrays in a row
-	// (e.g. one per line).
-	dec := json.NewDecoder(strings.NewReader(trimmed))
+var toolUseMarker = regexp.MustCompile(`"type"\s*:\s*"tool_use"`)
+
+// extractToolCalls finds emulated tool calls in a reply that may start with
+// ordinary text. It returns the text before the calls, the calls, and any
+// text after them. Calls may be objects, arrays of objects, several values
+// in a row, and may be wrapped in a code fence.
+func extractToolCalls(text string) (before string, calls []ParsedToolCall, after string, ok bool) {
+	for _, loc := range toolUseMarker.FindAllStringIndex(text, -1) {
+		// Try the nearest few '{' before the marker as the object start.
+		tried := 0
+		for open := strings.LastIndexByte(text[:loc[0]], '{'); open >= 0 && tried < 4; open = strings.LastIndexByte(text[:open], '{') {
+			tried++
+			start := open
+			// Include an enclosing '[' (array of calls).
+			if p := strings.TrimRight(text[:open], " \t\r\n"); strings.HasSuffix(p, "[") {
+				start = len(p) - 1
+			}
+			parsed, end := decodeToolCalls(text[start:])
+			if len(parsed) == 0 {
+				continue
+			}
+			return stripTrailingFence(text[:start]), parsed, stripLeadingFence(text[start+end:]), true
+		}
+	}
+	return text, nil, "", false
+}
+
+// decodeToolCalls decodes consecutive tool-call JSON values (separated by
+// whitespace or code fences) and returns them with the number of bytes used.
+func decodeToolCalls(s string) ([]ParsedToolCall, int) {
 	var calls []ParsedToolCall
+	pos := 0
 	for {
+		rest := s[pos:]
+		skip := len(rest) - len(strings.TrimLeft(rest, " \t\r\n"))
+		if r := rest[skip:]; len(calls) > 0 && strings.HasPrefix(r, "```") {
+			// A fence between calls: skip the fence line.
+			nl := strings.IndexByte(r, '\n')
+			if nl < 0 {
+				return calls, pos
+			}
+			next := strings.TrimLeft(r[nl+1:], " \t\r\n")
+			if !strings.HasPrefix(next, "{") && !strings.HasPrefix(next, "[") {
+				return calls, pos
+			}
+			skip += nl + 1
+		}
+		rest = s[pos+skip:]
+		if !strings.HasPrefix(strings.TrimLeft(rest, " \t\r\n"), "{") && !strings.HasPrefix(strings.TrimLeft(rest, " \t\r\n"), "[") {
+			return calls, pos
+		}
+		dec := json.NewDecoder(strings.NewReader(rest))
 		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, response, false
+		if dec.Decode(&raw) != nil {
+			return calls, pos
 		}
-		var batch []ParsedToolCall
-		if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
-			if json.Unmarshal(raw, &batch) != nil {
-				return nil, response, false
-			}
-		} else {
-			var one ParsedToolCall
-			if json.Unmarshal(raw, &one) != nil {
-				return nil, response, false
-			}
-			batch = []ParsedToolCall{one}
+		batch, valid := toolCallsFromJSON(raw)
+		if !valid {
+			return calls, pos
 		}
-		for _, c := range batch {
-			if c.Type != "tool_use" || c.Name == "" {
-				return nil, response, false
-			}
-			if c.Input == nil {
-				c.Input = map[string]interface{}{}
-			}
-			c.ID = generateToolID()
-			calls = append(calls, c)
-		}
+		calls = append(calls, batch...)
+		pos += skip + int(dec.InputOffset())
 	}
-	if len(calls) > 0 {
-		return calls, "", true
-	}
+}
 
-	// Not a valid tool call, return original response
-	return nil, response, false
+// toolCallsFromJSON accepts {"type":"tool_use",...} or an array of them.
+func toolCallsFromJSON(raw json.RawMessage) ([]ParsedToolCall, bool) {
+	var batch []ParsedToolCall
+	if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+		if json.Unmarshal(raw, &batch) != nil || len(batch) == 0 {
+			return nil, false
+		}
+	} else {
+		var one ParsedToolCall
+		if json.Unmarshal(raw, &one) != nil {
+			return nil, false
+		}
+		batch = []ParsedToolCall{one}
+	}
+	for i := range batch {
+		if batch[i].Type != "tool_use" || batch[i].Name == "" {
+			return nil, false
+		}
+		if batch[i].Input == nil {
+			batch[i].Input = map[string]interface{}{}
+		}
+		batch[i].ID = generateToolID()
+	}
+	return batch, true
+}
+
+// stripTrailingFence removes an opening ``` / ```json line at the end of s.
+func stripTrailingFence(s string) string {
+	t := strings.TrimRight(s, " \t\r\n")
+	if i := strings.LastIndex(t, "```"); i >= 0 && !strings.Contains(t[i:], "\n") {
+		if lang := strings.TrimSpace(t[i+3:]); lang == "" || lang == "json" || lang == "JSON" {
+			return t[:i]
+		}
+	}
+	return s
+}
+
+// stripLeadingFence removes a closing ``` at the start of s.
+func stripLeadingFence(s string) string {
+	t := strings.TrimLeft(s, " \t\r\n")
+	if strings.HasPrefix(t, "```") {
+		return strings.TrimPrefix(t, "```")
+	}
+	return s
 }
 
 // HasToolsInRequest checks if the request offers tools the model may call.
@@ -270,42 +337,42 @@ func ShouldUseToolSchema(toolChoice *ToolChoice) bool {
 	return toolChoice.Type == "any" || toolChoice.Type == "tool"
 }
 
-// stripCodeFence removes a surrounding ```/```json fence, if present.
-func stripCodeFence(s string) string {
-	if !strings.HasPrefix(s, "```") || !strings.HasSuffix(s, "```") || len(s) < 6 {
-		return s
-	}
-	inner := strings.TrimSuffix(s, "```")
-	if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
-		inner = inner[nl+1:]
-	} else {
-		inner = strings.TrimPrefix(inner, "```")
-	}
-	return strings.TrimSpace(inner)
-}
-
-// applyToolEmulation turns an emulated tool call in a collected reply into
-// tool_use blocks. Thinking blocks are kept in front of the calls.
+// applyToolEmulation turns emulated tool calls in a collected reply into
+// tool_use blocks. Text before a call stays a text block; text after the
+// calls (which the model should not write) is appended to it.
 func applyToolEmulation(resp *AnthropicResponse) *AnthropicResponse {
-	var text strings.Builder
-	var kept []ContentBlock
+	var content []ContentBlock
+	found := false
 	for _, b := range resp.Content {
-		switch b.Type {
-		case "text":
-			text.WriteString(b.Text)
-		case "thinking", "redacted_thinking", "tool_use":
-			kept = append(kept, b)
+		if b.Type != "text" {
+			if b.Type == "tool_use" {
+				found = true
+			}
+			content = append(content, b)
+			continue
+		}
+		before, calls, after, ok := extractToolCalls(b.Text)
+		if !ok {
+			content = append(content, b)
+			continue
+		}
+		found = true
+		text := strings.TrimRight(before, " \t\r\n")
+		if rest := strings.TrimSpace(after); rest != "" {
+			text = strings.TrimSpace(text + "\n\n" + rest)
+		}
+		if text != "" {
+			content = append(content, ContentBlock{Type: "text", Text: text})
+		}
+		for _, c := range calls {
+			content = append(content, ContentBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input})
 		}
 	}
-	calls, _, ok := ParseToolCalls(text.String())
-	if !ok {
+	if !found {
 		return resp
 	}
 	out := *resp
-	out.Content = kept
-	for _, c := range calls {
-		out.Content = append(out.Content, ContentBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input})
-	}
+	out.Content = content
 	if resp.StopReason != "max_tokens" {
 		out.StopReason = "tool_use"
 	}

@@ -29,6 +29,9 @@ Reworked for current Claude Code CLI releases.
 - `output_config.format` supported alongside `output_format`; structured output waits for the CLI's validation.
 - New `GET /v1/models` and `GET /v1/models/{id}` (Models API format, paginated): the models the logged-in account can pick, read from the CLI without a model call, cached for `CC_BRIDGE_MODELS_TTL` (10m). `default` is accepted as a model alias.
 - Native calls to client tools are passed through as `tool_use`; tool-enabled streams send plain-text replies live.
+- Works as the API backend of Claude Code: replies with a message followed by tool calls (one or several) become `text` + `tool_use` blocks, also when streaming; `system`-role messages inside `messages` are merged into the system prompt instead of failing with 400.
+- Every turn tells the model that environment details injected by the bridge's CLI (working directory, platform, account email) belong to the bridge host, so it uses the client's environment instead.
+- `/models` and `/models/{id}` also work without the `/v1` prefix. Error responses are logged.
 - Usage includes `cache_creation_input_tokens` and `cache_read_input_tokens`; `stop_reason` reflects the real value.
 - Unit tests use a fake CLI that replays captured CLI output; integration tests cover text, streaming, images/PDF, structured output, tools, max_tokens, model fallback and thinking.
 

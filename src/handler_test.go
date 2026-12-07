@@ -70,6 +70,16 @@ func (f *fakeCLI) calls() []string {
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
 }
 
+// stdinContent returns the user turn's content blocks without the relay notice.
+func (f *fakeCLI) stdinContent() []interface{} {
+	f.t.Helper()
+	content := f.stdinMessage()["message"].(map[string]interface{})["content"].([]interface{})
+	if len(content) == 0 || content[0].(map[string]interface{})["text"] != relayNotice {
+		f.t.Fatalf("user turn must start with the relay notice: %v", content)
+	}
+	return content[1:]
+}
+
 func (f *fakeCLI) stdinMessage() map[string]interface{} {
 	data, err := os.ReadFile(f.stdin)
 	if err != nil {
@@ -175,8 +185,7 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	if env, _ := os.ReadFile(f.envFile); string(env) != "100" {
 		t.Errorf("CLAUDE_CODE_MAX_OUTPUT_TOKENS = %q, want 100", env)
 	}
-	stdin := f.stdinMessage()
-	content := stdin["message"].(map[string]interface{})["content"].([]interface{})
+	content := f.stdinContent()
 	if len(content) != 1 || content[0].(map[string]interface{})["text"] != "Say hi" {
 		t.Errorf("stdin content = %v", content)
 	}
@@ -370,7 +379,7 @@ func TestMessages_MultiTurnWithImage(t *testing.T) {
 		{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="},"cache_control":{"type":"ephemeral"}},{"type":"text","text":"What is in the image?"}]}]}`
 	decodeMessage(t, f.post(body))
 
-	content := f.stdinMessage()["message"].(map[string]interface{})["content"].([]interface{})
+	content := f.stdinContent()
 	if len(content) != 3 {
 		t.Fatalf("expected text, image, text blocks; got %v", content)
 	}
@@ -649,6 +658,7 @@ func TestModels_GetByIDOrAlias(t *testing.T) {
 		"/v1/models/claude-fable-5-2": "claude-fable-5-2",
 		"/v1/models/haiku":            "claude-haiku-5-5",
 		"/v1/models/default":          "claude-opus-5-5",
+		"/models/sonnet":              "claude-sonnet-5-5",
 	} {
 		var m ModelInfo
 		resp := f.get(path)

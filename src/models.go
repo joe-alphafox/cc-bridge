@@ -194,7 +194,8 @@ func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/models"), "/"); id != "" {
+	path := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1"), "/models")
+	if id := strings.Trim(path, "/"); id != "" {
 		m, ok := findModel(models, id)
 		if !ok {
 			writeErrorResponse(w, http.StatusNotFound, "not_found_error", "model: "+id)

@@ -46,6 +46,9 @@ func (s *server) routes() http.Handler {
 	mux.Handle("/v1/messages", s.requireAuth(http.HandlerFunc(s.handleMessages)))
 	mux.Handle("/v1/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.Handle("/v1/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
+	// Some clients append /models to a base URL without /v1.
+	mux.Handle("/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
+	mux.Handle("/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.HandleFunc("/health", handleHealth)
 	return mux
 }
@@ -112,7 +115,12 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, err := buildUserContent(req.Messages)
+	messages, systemMessages := splitSystemMessages(req.Messages)
+	if len(messages) == 0 {
+		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "messages: at least one user or assistant message is required")
+		return
+	}
+	content, err := buildUserContent(messages)
 	if err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
@@ -126,7 +134,8 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// Tool use is emulated: tool definitions go into the system prompt and the
 	// model answers with JSON that is converted into tool_use blocks.
 	toolsMode := HasToolsInRequest(req)
-	system := req.SystemText()
+	system := strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n")
+	system = strings.TrimSpace(system)
 	schema := req.JSONSchema()
 	if toolsMode {
 		system = GenerateToolSystemPrompt(req.Tools, system, req.ToolChoice)
@@ -169,19 +178,13 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Streaming with emulated tools: live while the reply is plain text.
+	// Streaming with emulated tools: text streams live, tool calls are
+	// converted as soon as their text block ends.
 	if req.Stream && toolsMode && schema == nil {
 		sse := newSSESink(w)
-		gate := newToolGate(sse)
-		if err := s.run(ctx, spec, fallback, opts, gate); err != nil {
+		if err := s.run(ctx, spec, fallback, opts, newToolStreamer(sse)); err != nil {
 			s.logRunError(ctx, err)
 			sse.fail(err)
-			return
-		}
-		if !gate.passthrough {
-			if err := emitFullMessage(sse, applyToolEmulation(gate.col.response())); err != nil {
-				s.logRunError(ctx, err)
-			}
 		}
 		return
 	}
@@ -394,6 +397,9 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // writeErrorResponse writes an Anthropic-formatted error response.
 func writeErrorResponse(w http.ResponseWriter, statusCode int, errorType, message string) {
+	if statusCode != http.StatusUnauthorized {
+		log.Printf("Responding %d %s: %s", statusCode, errorType, truncate(message, 300))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	resp := ErrorResponse{Type: "error", Error: ErrorDetail{Type: errorType, Message: message}}
