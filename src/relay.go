@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // The CLI (with --include-partial-messages) emits the raw Messages API stream
@@ -19,6 +20,7 @@ const structuredOutputTool = "StructuredOutput"
 
 type relayOptions struct {
 	includeThinking bool // forward thinking / redacted_thinking blocks
+	thinkingUpdates bool // forward thinking progress updates (empty deltas with estimated_tokens)
 	schemaMode      bool // convert the StructuredOutput tool call into a text block
 	// clientTools maps the tool names the model sees to the client's tool
 	// names. When the model calls one of them natively, the call is passed
@@ -48,6 +50,23 @@ type relay struct {
 	stopSequence  *string
 	sawStructure  bool // a StructuredOutput call was seen in the current message
 	sawClientTool bool // a native call to a client tool was seen
+
+	lastPing time.Time
+}
+
+// pingInterval limits keep-alive pings. The CLI streams thinking as progress
+// updates without text, and internal blocks are not forwarded: without pings
+// the client would see a silent stream for minutes while the model thinks,
+// and Claude Code gives up on silent streams (then retries without streaming).
+const pingInterval = 2 * time.Second
+
+// keepAlive sends a ping for an upstream event that is not forwarded.
+func (r *relay) keepAlive() error {
+	if !r.started || r.finished || time.Since(r.lastPing) < pingInterval {
+		return nil
+	}
+	r.lastPing = time.Now()
+	return r.sink.send("ping", map[string]interface{}{"type": "ping"})
 }
 
 func newRelay(sink eventSink, opts relayOptions) *relay {
@@ -121,7 +140,7 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 	case "content_block_start":
 		block, kind := r.translateBlockStart(ev.ContentBlock)
 		if block == nil {
-			return false, nil
+			return false, r.keepAlive()
 		}
 		idx := r.next
 		r.next++
@@ -132,14 +151,24 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 			"type": "content_block_start", "index": idx, "content_block": block,
 		})
 
+	case "ping":
+		return false, r.keepAlive()
+
 	case "content_block_delta":
 		idx, ok := r.index[ev.Index]
 		if !ok {
-			return false, nil
+			return false, r.keepAlive()
+		}
+		if r.kind[idx] == "thinking" && r.opts.thinkingUpdates {
+			if update := thinkingUpdate(ev.Delta); update != nil {
+				return false, r.sink.send("content_block_delta", map[string]interface{}{
+					"type": "content_block_delta", "index": idx, "delta": update,
+				})
+			}
 		}
 		delta := translateDelta(r.kind[idx], ev.Delta)
 		if delta == nil {
-			return false, nil
+			return false, r.keepAlive()
 		}
 		return false, r.sink.send("content_block_delta", map[string]interface{}{
 			"type": "content_block_delta", "index": idx, "delta": delta,
@@ -224,6 +253,22 @@ func (r *relay) translateBlockStart(b map[string]interface{}) (map[string]interf
 		}
 	}
 	return nil, "" // internal tools, server tools, etc.
+}
+
+// thinkingUpdate returns a thinking progress update (a thinking_delta without
+// text) for clients that asked for display "updates".
+func thinkingUpdate(d map[string]interface{}) map[string]interface{} {
+	if typ, _ := d["type"].(string); typ != "thinking_delta" {
+		return nil
+	}
+	if text, _ := d["thinking"].(string); text != "" {
+		return nil
+	}
+	out := map[string]interface{}{"type": "thinking_delta", "thinking": ""}
+	if n, ok := d["estimated_tokens"].(float64); ok {
+		out["estimated_tokens"] = n
+	}
+	return out
 }
 
 // translateDelta keeps only standard delta fields for the block kind.

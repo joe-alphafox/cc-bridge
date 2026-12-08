@@ -97,6 +97,9 @@ func TestInstanceDirs_CleansDeadInstances(t *testing.T) {
 	if _, err := os.Stat(dead); !os.IsNotExist(err) {
 		t.Errorf("dead instance dir kept")
 	}
+	if work != filepath.Join(base, "work") {
+		t.Errorf("work = %s, want a fixed path", work)
+	}
 	for _, d := range []string{alive, other, work, sessions} {
 		if _, err := os.Stat(d); err != nil {
 			t.Errorf("%s removed: %v", d, err)
@@ -108,6 +111,9 @@ func TestInstanceDirs_CleansDeadInstances(t *testing.T) {
 	removeInstance(instance)
 	if _, err := os.Stat(instance); !os.IsNotExist(err) {
 		t.Errorf("instance not removed")
+	}
+	if _, err := os.Stat(work); err != nil {
+		t.Errorf("shared work dir removed: %v", err)
 	}
 }
 

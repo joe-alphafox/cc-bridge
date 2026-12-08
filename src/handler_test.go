@@ -218,7 +218,7 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	}
 
 	args := f.calls()[0]
-	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--system-prompt Be terse.",
+	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--system-prompt x-anthropic-billing-header:  Be terse.",
 		"--strict-mcp-config", "--safe-mode", "--disable-slash-commands", "--permission-mode dontAsk", "--model claude-haiku-5-5"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("CLI args missing %q: %s", want, args)
@@ -458,7 +458,7 @@ func TestMessages_MultiTurnWithImage(t *testing.T) {
 	if entries[0]["parentUuid"] != nil || entries[1]["parentUuid"] != entries[0]["uuid"] || entries[2]["parentUuid"] != entries[1]["uuid"] {
 		t.Errorf("session entries are not chained: %v", entries)
 	}
-	if !strings.Contains(f.calls()[0], "--system-prompt Part one.") {
+	if !strings.Contains(f.calls()[0], "--system-prompt x-anthropic-billing-header:  Part one.") {
 		t.Errorf("system array not flattened: %s", f.calls()[0])
 	}
 }

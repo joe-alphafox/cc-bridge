@@ -187,10 +187,20 @@ const relayNotice = "<relay_notice>This conversation is relayed from a remote cl
 	"When the client's instructions describe an environment (for example a working directory), " +
 	"that environment is the one that applies.</relay_notice>"
 
+// relayMarker must start the system prompt passed to the CLI. Claude Code
+// clients begin their system prompt with this attribution line; when it is
+// missing, the CLI (2.1.33x, first-party API) uses a server-side conversation
+// thread ("thread":{"type":"create"}) instead of a cache breakpoint on the
+// last assistant message. Every bridge request is a new CLI process, so the
+// thread is never continued and the whole conversation history is written to
+// the prompt cache again on each request. The line is inert text; the CLI
+// still sends its own attribution header.
+const relayMarker = "x-anthropic-billing-header:"
+
 // withRelayNotice returns the system prompt sent to the CLI.
 func withRelayNotice(system string) string {
-	if system == "" {
-		return relayNotice
+	if !strings.HasPrefix(strings.TrimLeft(system, " \t\r\n"), relayMarker) {
+		system = strings.TrimSpace(relayMarker + "\n\n" + system)
 	}
 	return system + "\n\n" + relayNotice
 }

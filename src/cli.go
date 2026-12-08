@@ -219,6 +219,12 @@ func wantsThinking(req AnthropicRequest) bool {
 	return req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive")
 }
 
+// wantsThinkingUpdates reports whether the client accepts thinking progress
+// updates (empty thinking deltas carrying estimated_tokens).
+func wantsThinkingUpdates(req AnthropicRequest) bool {
+	return wantsThinking(req) && req.Thinking.Display == "updates"
+}
+
 // apiError is an error with an Anthropic error type and HTTP status.
 type apiError struct {
 	Status  int

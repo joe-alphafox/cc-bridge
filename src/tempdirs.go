@@ -9,29 +9,34 @@ import (
 	"strings"
 )
 
-// Each bridge process keeps its CLI working directory and session files in
-// <tmp>/ccbridge-<uid>/<pid>-<random>/{work,sessions}. They are removed on a
-// clean exit; directories left behind by a killed process (SIGKILL, crash,
-// power loss) are removed at the next start, once their process is gone.
+// The CLI runs in <tmp>/ccbridge-<uid>/work, an empty directory shared by all
+// bridge processes. Its path is part of the prompt the CLI sends, so it must
+// not change between restarts, or the prompt cache of every conversation
+// would be lost. Each process keeps its session files in
+// <tmp>/ccbridge-<uid>/<pid>-<random>/sessions, removed on a clean exit;
+// directories left behind by a killed process (SIGKILL, crash, power loss)
+// are removed at the next start, once their process is gone.
 
-// instanceDirs creates this process's directories under base and removes
-// those of dead instances. It returns the instance directory.
+// instanceDirs creates the shared working directory and this process's
+// directories under base, and removes those of dead instances. It returns
+// the instance directory.
 func instanceDirs(base string) (instance, work, sessions string, err error) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return "", "", "", err
 	}
 	cleanStaleInstances(base)
+	work = filepath.Join(base, "work")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		return "", "", "", err
+	}
 	instance, err = os.MkdirTemp(base, fmt.Sprintf("%d-*", os.Getpid()))
 	if err != nil {
 		return "", "", "", err
 	}
-	work = filepath.Join(instance, "work")
 	sessions = filepath.Join(instance, "sessions")
-	for _, d := range []string{work, sessions} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			os.RemoveAll(instance)
-			return "", "", "", err
-		}
+	if err := os.Mkdir(sessions, 0o700); err != nil {
+		os.RemoveAll(instance)
+		return "", "", "", err
 	}
 	return instance, work, sessions, nil
 }
@@ -51,7 +56,7 @@ func cleanStaleInstances(base string) {
 		if !e.IsDir() {
 			continue
 		}
-		pidStr, _, ok := strings.Cut(e.Name(), "-")
+		pidStr, _, ok := strings.Cut(e.Name(), "-") // skips "work"
 		pid, err := strconv.Atoi(pidStr)
 		if !ok || err != nil || pid <= 0 || pid == os.Getpid() || pidAlive(pid) {
 			continue
@@ -62,8 +67,9 @@ func cleanStaleInstances(base string) {
 	}
 }
 
-// removeInstance deletes an instance directory and the scratch directory the
-// CLI keeps for its working directory (<tmp>/claude-<uid>/<sanitized cwd>).
+// removeInstance deletes an instance directory, and the CLI scratch
+// directory (<tmp>/claude-<uid>/<sanitized cwd>) of the per-instance working
+// directory used before 0.4.1.
 func removeInstance(dir string) {
 	os.RemoveAll(cliScratchDir(filepath.Join(dir, "work")))
 	os.RemoveAll(dir)
