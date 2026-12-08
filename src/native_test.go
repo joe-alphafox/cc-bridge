@@ -44,7 +44,7 @@ func TestMessages_NativeToolsSession(t *testing.T) {
 		t.Errorf("safe mode would disable the client tool server: %s", args)
 	}
 	sys := argValue(args, "--system-prompt")
-	if !strings.Contains(sys, "You are Claude Code.") || !strings.Contains(sys, "/Users/joe/proj") || !strings.Contains(sys, relayNotice) {
+	if !strings.Contains(sys, "You are Claude Code.") || strings.Contains(sys, "/Users/joe/proj") || !strings.Contains(sys, relayNotice) {
 		t.Errorf("system prompt = %q", sys)
 	}
 	if strings.Contains(sys, "tool_use") {
@@ -77,6 +77,10 @@ func TestMessages_NativeToolsSession(t *testing.T) {
 	}
 	if tu := asst[2].(map[string]interface{}); tu["name"] != "ToolSearch_" {
 		t.Errorf("ToolSearch must be renamed in history: %v", tu)
+	}
+	// The trailing system message stays in the last user message.
+	if last, _ := json.Marshal(res); !strings.Contains(string(last), `client_system_message\u003e\n# Environment\nPrimary working directory: /Users/joe/proj`) {
+		t.Errorf("system message not kept in place: %s", last)
 	}
 	ref, _ := json.Marshal(res[1])
 	if !strings.Contains(string(ref), "Tool loaded: WebFetch") {

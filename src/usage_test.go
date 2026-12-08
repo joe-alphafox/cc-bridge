@@ -120,3 +120,79 @@ func TestHandleUsage(t *testing.T) {
 		t.Errorf("CLI ran %d times, want 1 (cached)", n)
 	}
 }
+
+func TestFoldSystemMessages(t *testing.T) {
+	in := []Message{
+		{Role: "system", Content: "first"},
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", Content: "hi"},
+		{Role: "system", Content: []interface{}{map[string]interface{}{"type": "text", "text": "middle"}}},
+		{Role: "user", Content: []interface{}{map[string]interface{}{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}, map[string]interface{}{"type": "text", "text": "go on"}}},
+		{Role: "system", Content: "last"},
+		{Role: "system", Content: "  "},
+	}
+	out, left := foldSystemMessages(in)
+	if len(out) != 3 || len(left) != 0 {
+		t.Fatalf("out=%v left=%v", out, left)
+	}
+	texts := func(m Message) []string {
+		var s []string
+		for _, b := range m.Content.([]interface{}) {
+			bm := b.(map[string]interface{})
+			if bm["type"] == "text" {
+				s = append(s, bm["text"].(string))
+			} else {
+				s = append(s, bm["type"].(string))
+			}
+		}
+		return s
+	}
+	want := [][]string{
+		{"<client_system_message>\nfirst\n</client_system_message>", "hello", "<client_system_message>\nmiddle\n</client_system_message>"},
+		nil,
+		{"tool_result", "go on", "<client_system_message>\nlast\n</client_system_message>"},
+	}
+	for i, w := range want {
+		if w == nil {
+			continue
+		}
+		if got := texts(out[i]); strings.Join(got, "|") != strings.Join(w, "|") {
+			t.Errorf("message %d = %q, want %q", i, got, w)
+		}
+	}
+	// A trailing system message stays with its user message as the
+	// conversation grows, so earlier messages do not change.
+	turn1, _ := foldSystemMessages([]Message{{Role: "user", Content: "q1"}, {Role: "system", Content: "s1"}})
+	turn2, _ := foldSystemMessages([]Message{{Role: "user", Content: "q1"}, {Role: "system", Content: "s1"}, {Role: "assistant", Content: "a1"}, {Role: "user", Content: "q2"}, {Role: "system", Content: "s2"}})
+	if shortHash(turn1[0].Content) != shortHash(turn2[0].Content) {
+		t.Errorf("first message changed: %v vs %v", turn1[0].Content, turn2[0].Content)
+	}
+	// The input is not modified (requests may be retried).
+	if s, _ := in[1].Content.(string); s != "hello" {
+		t.Errorf("input modified: %v", in[1].Content)
+	}
+	if _, left := foldSystemMessages([]Message{{Role: "system", Content: "only"}}); len(left) != 1 {
+		t.Errorf("leftover = %v", left)
+	}
+}
+
+func TestRecentEvents_DropsResetWindows(t *testing.T) {
+	u := newUsageTracker()
+	u.noteRateLimit(json.RawMessage(`{"status":"rejected","rateLimitType":"five_hour","resetsAt":1000}`))
+	u.noteRateLimit(json.RawMessage(`{"status":"allowed_warning","rateLimitType":"seven_day","resetsAt":4102444800}`))
+	ev := u.recentEvents()
+	if _, ok := ev["five_hour"]; ok || ev["seven_day"].Status != "allowed_warning" {
+		t.Errorf("events = %+v", ev)
+	}
+	if u.retryAfter() != 0 {
+		t.Errorf("a reset window must not give a Retry-After")
+	}
+}
+
+func TestTraceRequest_HashesIgnoreCacheControl(t *testing.T) {
+	a := []interface{}{map[string]interface{}{"type": "text", "text": "x", "cache_control": map[string]interface{}{"type": "ephemeral"}}}
+	b := []interface{}{map[string]interface{}{"type": "text", "text": "x"}}
+	if shortHash(withoutKey(a, "cache_control")) != shortHash(withoutKey(b, "cache_control")) {
+		t.Error("cache_control changes the hash")
+	}
+}

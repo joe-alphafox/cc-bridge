@@ -84,6 +84,7 @@ type tokenTotals struct {
 	Input         int64 `json:"input"`
 	CacheRead     int64 `json:"cache_read"`
 	CacheCreation int64 `json:"cache_creation"`
+	CacheWrite1h  int64 `json:"cache_creation_1h"` // part of CacheCreation kept for 1 hour
 	Output        int64 `json:"output"`
 }
 
@@ -92,6 +93,9 @@ func (t *tokenTotals) add(u Usage) {
 	t.CacheRead += int64(max(u.CacheReadInputTokens, 0))
 	t.CacheCreation += int64(max(u.CacheCreationInputTokens, 0))
 	t.Output += int64(max(u.OutputTokens, 0))
+	if u.CacheCreation != nil {
+		t.CacheWrite1h += int64(u.CacheCreation.Ephemeral1h)
+	}
 }
 
 // cacheHitRatio is the share of input tokens read from the prompt cache.
@@ -171,6 +175,9 @@ func (s *server) finishRequest(ctx context.Context, rec *requestRecord, err erro
 		u := rec.usage
 		line += fmt.Sprintf(" stop=%s in=%d cache_read=%d cache_write=%d out=%d",
 			rec.stop, max(u.InputTokens, 0), max(u.CacheReadInputTokens, 0), max(u.CacheCreationInputTokens, 0), max(u.OutputTokens, 0))
+		if c := u.CacheCreation; c != nil && c.Ephemeral5m > 0 {
+			line += fmt.Sprintf(" cache_write_5m=%d", c.Ephemeral5m)
+		}
 	}
 	line += fmt.Sprintf(" dur=%.1fs", time.Since(rec.start).Seconds())
 	log.Print(line)

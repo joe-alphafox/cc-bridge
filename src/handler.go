@@ -148,12 +148,15 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	messages, systemMessages := splitSystemMessages(req.Messages)
+	messages, systemMessages := foldSystemMessages(req.Messages)
 	if len(messages) == 0 {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "messages: at least one user or assistant message is required")
 		return
 	}
 	system := strings.TrimSpace(strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n"))
+	if s.cfg.Trace {
+		traceRequest(r, req, messages, withRelayNotice(system), countRole(req.Messages, "system"))
+	}
 	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
 	spec := runSpec{Model: primary, Effort: resolveEffort(req), MaxTokens: req.MaxTokens}
 	opts := relayOptions{includeThinking: wantsThinking(req), thinkingUpdates: wantsThinkingUpdates(req)}

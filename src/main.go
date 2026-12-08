@@ -68,6 +68,8 @@ func main() {
 		ToolMode:       getEnvOrDefault("CC_BRIDGE_TOOL_MODE", "native"),
 		QueueTimeout:   getEnvDuration("CC_BRIDGE_QUEUE_TIMEOUT", 60*time.Second),
 		EnvKeep:        strings.Split(os.Getenv("CC_BRIDGE_CLI_ENV_KEEP"), ","),
+		CacheTTL:       cacheTTL(getEnvOrDefault("CC_BRIDGE_CACHE_TTL", "1h")),
+		Trace:          os.Getenv("CC_BRIDGE_TRACE") == "true",
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
@@ -91,8 +93,8 @@ func main() {
 
 	go func() {
 		<-quit
-		log.Println("Server is shutting down...")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		log.Printf("Server is shutting down (waiting for %d running requests)...", len(srv.sem))
+		ctx, cancel := context.WithTimeout(context.Background(), getEnvDuration("CC_BRIDGE_SHUTDOWN_TIMEOUT", 2*time.Minute))
 		defer cancel()
 		server.SetKeepAlivesEnabled(false)
 		if err := server.Shutdown(ctx); err != nil {
@@ -111,6 +113,16 @@ func main() {
 
 	<-done
 	log.Println("Server stopped")
+}
+
+// cacheTTL validates CC_BRIDGE_CACHE_TTL.
+func cacheTTL(v string) string {
+	switch v {
+	case "1h", "5m", "auto":
+		return v
+	}
+	log.Printf("Ignoring CC_BRIDGE_CACHE_TTL=%q (use 1h, 5m or auto); using 1h", v)
+	return "1h"
 }
 
 func firstNonEmpty(vals ...string) string {

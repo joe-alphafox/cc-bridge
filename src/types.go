@@ -186,6 +186,14 @@ type Usage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	OutputTokens             int `json:"output_tokens"`
+	// CacheCreation splits cache writes by lifetime (5 minutes / 1 hour).
+	CacheCreation *CacheCreation `json:"cache_creation,omitempty"`
+}
+
+// CacheCreation is the usage.cache_creation breakdown.
+type CacheCreation struct {
+	Ephemeral5m int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int `json:"ephemeral_1h_input_tokens"`
 }
 
 // add accumulates usage across several upstream API calls.
@@ -194,6 +202,13 @@ func (u *Usage) add(o Usage) {
 	u.CacheCreationInputTokens += o.CacheCreationInputTokens
 	u.CacheReadInputTokens += o.CacheReadInputTokens
 	u.OutputTokens += o.OutputTokens
+	if o.CacheCreation != nil {
+		if u.CacheCreation == nil {
+			u.CacheCreation = &CacheCreation{}
+		}
+		u.CacheCreation.Ephemeral5m += o.CacheCreation.Ephemeral5m
+		u.CacheCreation.Ephemeral1h += o.CacheCreation.Ephemeral1h
+	}
 }
 
 // ErrorResponse represents an API error.

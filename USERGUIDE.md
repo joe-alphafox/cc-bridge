@@ -142,6 +142,10 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_MODELS_TTL` | `10m` | How long the `/v1/models` list is cached |
 | `CC_BRIDGE_QUEUE_TIMEOUT` | `60s` | Longest wait for a free CLI slot; then `529 overloaded_error` (clients retry) |
 | `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | How often the self-check runs (`0`: only at startup); `/health` returns 503 while it fails |
+| `CC_BRIDGE_CACHE_TTL` | `1h` | Prompt cache lifetime the CLI requests: `1h` (survives breaks up to an hour), `5m`, or `auto` (the CLI decides) |
+| `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL` |
+| `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
+| `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages; no content) to diagnose prompt cache misses |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
@@ -374,6 +378,7 @@ message = client.messages.create(
 | `/models`, `/models/{model_id}` | GET | Same as above, without the `/v1` prefix |
 | `/health` | GET | Health check: `OK`, or `503` while the latest self-check fails (no key needed) |
 | `/stats` | GET | Usage since start: requests, token totals, cache hit ratio, per-model counts, slots in use and queued, latest self-check (needs the API key) |
+| `/usage` | GET | Subscription usage of the bridge's Claude account: 5-hour and 7-day windows (percent used, reset time), per-model windows, extra usage, and recent rate-limit events. Asked from the CLI, no model call; cached for a minute (`?refresh=1` to bypass). Needs the API key |
 
 ### Tool Use Support
 
@@ -531,6 +536,16 @@ Request ok: mode=native model=claude-opus-5-5 stream=true session=0f0d1c98 stop=
 ```bash
 curl -s http://localhost:8321/stats -H "x-api-key: $KEY"
 ```
+
+Remaining subscription quota (the same 5-hour and 7-day windows Claude shows):
+
+```bash
+curl -s http://localhost:8321/usage -H "x-api-key: $KEY"
+```
+
+When the account hits a limit, requests get `429 rate_limit_error` with a `Retry-After` header (seconds until the window resets) instead of an error that clients would retry at once. A prompt that is too long gets `400 invalid_request_error`, so Claude Code compacts the conversation.
+
+Restarting the service (`systemctl --user restart cc-bridge`) lets running requests finish first (up to `CC_BRIDGE_SHUTDOWN_TIMEOUT`, 2 minutes); new connections are refused meanwhile and retried by the clients.
 
 When all `--max-concurrency` CLI slots stay busy for `CC_BRIDGE_QUEUE_TIMEOUT` (60s), further requests get `529 overloaded_error`, which Claude Code and the SDKs retry automatically.
 
