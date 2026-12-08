@@ -534,7 +534,7 @@ curl -s http://localhost:8321/stats -H "x-api-key: $KEY"
 
 When all `--max-concurrency` CLI slots stay busy for `CC_BRIDGE_QUEUE_TIMEOUT` (60s), further requests get `529 overloaded_error`, which Claude Code and the SDKs retry automatically.
 
-Temporary files (the CLI's working directory and per-request session files) live in `$TMPDIR/ccbridge-<uid>/<pid>-*` and are removed on exit; those of a process that was killed are removed at the next start.
+The CLI runs in the empty directory `$TMPDIR/ccbridge-<uid>/work` (a fixed path, so restarts keep the prompt cache). Per-request session files live in `$TMPDIR/ccbridge-<uid>/<pid>-*` and are removed on exit; those of a process that was killed are removed at the next start.
 
 User services normally run only while you are logged in. To start the bridge at boot:
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+### Speed and prompt cache
+- Thinking no longer leaves the stream silent. The CLI streams thinking as progress updates without text, which the relay dropped: during long thinking (60–120 s at high effort) Claude Code received nothing, sometimes gave up on the stream and repeated the request without streaming. Updates are now forwarded when the client asked for `display: "updates"`, otherwise `ping` events keep the stream alive (upstream pings are forwarded too).
+- Conversation history stays in the prompt cache. Unless the system prompt starts with an attribution line (as Claude Code's does), the CLI uses a server-side conversation thread instead of a cache breakpoint on the last assistant message; since every request is a new CLI process, the whole history was written to the cache again (seen as `cache_read` stuck at the size of tools + system prompt). The bridge now always starts the system prompt with that line.
+- The CLI's working directory is a fixed path (`$TMPDIR/ccbridge-<uid>/work`), so restarting the bridge no longer invalidates the prompt cache of every conversation.
+
 ## 0.4.0
 
 ### Operations

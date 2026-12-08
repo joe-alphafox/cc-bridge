@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -257,5 +258,70 @@ func TestGeneratedIDsAreUnique(t *testing.T) {
 	}
 	if !strings.HasPrefix(generateMessageID(), "msg_") {
 		t.Error("message id prefix")
+	}
+}
+
+type eventRecorder struct{ events []string }
+
+func (e *eventRecorder) send(event string, p map[string]interface{}) error {
+	if event == "content_block_delta" {
+		d, _ := json.Marshal(p["delta"])
+		event += " " + string(d)
+	}
+	e.events = append(e.events, event)
+	return nil
+}
+
+// Thinking arrives as progress updates without text. The stream must not go
+// silent: updates are forwarded when the client asked for them, otherwise
+// the bridge sends pings (throttled).
+func TestRelay_ThinkingUpdatesKeepStreamAlive(t *testing.T) {
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_x","model":"m","usage":{"input_tokens":5}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+		`{"type":"ping"}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":null}}`,
+	}
+	run := func(opts relayOptions, wait time.Duration) []string {
+		rec := &eventRecorder{}
+		r := newRelay(rec, opts)
+		for _, e := range events {
+			if _, err := r.handle(json.RawMessage(e)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(wait)
+		}
+		return rec.events
+	}
+
+	got := run(relayOptions{includeThinking: true, thinkingUpdates: true}, 0)
+	want := []string{"message_start", "content_block_start", "ping",
+		`content_block_delta {"estimated_tokens":50,"thinking":"","type":"thinking_delta"}`,
+		`content_block_delta {"thinking":"","type":"thinking_delta"}`}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("updates:\n got %v\nwant %v", got, want)
+	}
+
+	// Display not "updates": pings, at most one per pingInterval.
+	got = run(relayOptions{includeThinking: true}, 0)
+	if strings.Join(got, "|") != "message_start|content_block_start|ping" {
+		t.Errorf("no updates: %v", got)
+	}
+	// Thinking not requested: the block is dropped, the stream still pings.
+	got = run(relayOptions{}, pingInterval/2+10*time.Millisecond)
+	if strings.Join(got, "|") != "message_start|ping|ping" {
+		t.Errorf("no thinking: %v", got)
+	}
+}
+
+// The system prompt passed to the CLI must start with the attribution line,
+// or the CLI uses a server-side thread and the history misses the cache.
+func TestWithRelayNotice_StartsWithMarker(t *testing.T) {
+	for _, in := range []string{"", "Be terse.", "x-anthropic-billing-header: cc_version=1; cc_entrypoint=sdk-cli;\n\nYou are Claude Code."} {
+		out := withRelayNotice(in)
+		if !strings.HasPrefix(out, relayMarker) || strings.Count(out, relayMarker) != 1 || !strings.HasSuffix(out, relayNotice) {
+			t.Errorf("withRelayNotice(%q) = %q", in, out)
+		}
 	}
 }

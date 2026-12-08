@@ -40,6 +40,7 @@ type OutputConfig struct {
 type ThinkingConfig struct {
 	Type         string `json:"type"`                    // "enabled", "adaptive" or "disabled"
 	BudgetTokens int    `json:"budget_tokens,omitempty"` // token budget for "enabled"
+	Display      string `json:"display,omitempty"`       // "summarized", "omitted", "updates"
 }
 
 // ToolChoice controls how Claude uses tools.
