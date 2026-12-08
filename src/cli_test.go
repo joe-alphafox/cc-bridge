@@ -324,4 +324,11 @@ func TestWithRelayNotice_StartsWithMarker(t *testing.T) {
 			t.Errorf("withRelayNotice(%q) = %q", in, out)
 		}
 	}
+	// The client's attribution line changes with every prompt; it must not
+	// reach the (cached) system prompt.
+	a := withRelayNotice("x-anthropic-billing-header: cc_version=2.1.339.e3f; cc_prompt_index=1; cch=11111;\n\nYou are Claude Code.")
+	b := withRelayNotice("x-anthropic-billing-header: cc_version=2.1.339.e3f; cc_prompt_index=2; cch=22222;\n\nYou are Claude Code.")
+	if a != b || !strings.HasPrefix(a, relayMarker+"\n\nYou are Claude Code.") {
+		t.Errorf("attribution line not normalized:\n%q\n%q", a, b)
+	}
 }

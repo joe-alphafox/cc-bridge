@@ -49,7 +49,7 @@ func (s *sseSink) send(event string, payload map[string]interface{}) error {
 func (s *sseSink) fail(err error) {
 	ae := asAPIError(err)
 	if !s.started {
-		writeErrorResponse(s.w, ae.Status, ae.Type, ae.Message)
+		writeAPIError(s.w, ae)
 		return
 	}
 	s.send("error", map[string]interface{}{

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -30,6 +31,7 @@ type server struct {
 	sem     chan struct{}
 	catalog modelCatalog
 	stats   *serverStats
+	usage   *usageTracker
 }
 
 func newServer(cfg Config) *server {
@@ -45,7 +47,7 @@ func newServer(cfg Config) *server {
 	if cfg.QueueTimeout <= 0 {
 		cfg.QueueTimeout = 60 * time.Second
 	}
-	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats()}
+	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats(), usage: newUsageTracker()}
 }
 
 func (s *server) routes() http.Handler {
@@ -57,6 +59,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.Handle("/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.Handle("/stats", s.requireAuth(http.HandlerFunc(s.handleStats)))
+	mux.Handle("/usage", s.requireAuth(http.HandlerFunc(s.handleUsage)))
 	mux.HandleFunc("/health", s.handleHealth)
 	return mux
 }
@@ -272,8 +275,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 	col := newCollector()
 	if err = s.run(ctx, spec, fallback, opts, col); err != nil {
 		s.logRunError(ctx, err)
-		ae := asAPIError(err)
-		writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
+		writeAPIError(w, asAPIError(err))
 		return
 	}
 	resp := col.response()
@@ -295,8 +297,7 @@ func (s *server) writeAcquireError(w http.ResponseWriter, ctx context.Context, e
 	if ctx.Err() != nil {
 		return // client went away while queued
 	}
-	ae := asAPIError(err)
-	writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
+	writeAPIError(w, asAPIError(err))
 }
 
 func (s *server) logRunError(ctx context.Context, err error) {
@@ -368,6 +369,7 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 		return false, false, nil
 	}
 
+	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()
 		if err == io.EOF {
@@ -376,6 +378,7 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 		if err != nil {
 			return emitted(), newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
 		}
+		s.usage.observe(line, &errKind)
 
 		switch line.Type {
 		case "stream_event":
@@ -430,7 +433,7 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 
 		case "result":
 			if line.IsError {
-				return emitted(), line.resultError()
+				return emitted(), s.usage.resultError(line, errKind)
 			}
 			if !rl.hasBlock {
 				text := line.Result
@@ -488,6 +491,14 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeErrorResponse writes an Anthropic-formatted error response.
+// writeAPIError writes ae as an Anthropic error response.
+func writeAPIError(w http.ResponseWriter, ae *apiError) {
+	if ae.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(ae.RetryAfter))
+	}
+	writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
+}
+
 func writeErrorResponse(w http.ResponseWriter, statusCode int, errorType, message string) {
 	if statusCode != http.StatusUnauthorized {
 		log.Printf("Responding %d %s: %s", statusCode, errorType, truncate(message, 300))

@@ -29,6 +29,7 @@ type Config struct {
 	SessionDir     string        // where per-request session files are written
 	ToolMode       string        // "native" (default) or "emulate"
 	QueueTimeout   time.Duration // longest wait for a free CLI slot before 529 overloaded_error
+	EnvKeep        []string      // extra variable names passed to the CLI despite cliBaseEnv
 }
 
 // runSpec describes one CLI invocation.
@@ -227,9 +228,10 @@ func wantsThinkingUpdates(req AnthropicRequest) bool {
 
 // apiError is an error with an Anthropic error type and HTTP status.
 type apiError struct {
-	Status  int
-	Type    string
-	Message string
+	Status     int
+	Type       string
+	Message    string
+	RetryAfter int // seconds, sent as Retry-After when > 0
 }
 
 func (e *apiError) Error() string { return e.Message }
@@ -291,6 +293,9 @@ type cliLine struct {
 	Request           json.RawMessage `json:"request"` // control_request payload
 	ToolUseResult     json.RawMessage `json:"tool_use_result"`
 	Usage             *Usage          `json:"usage"`
+	RateLimitInfo     json.RawMessage `json:"rate_limit_info"` // rate_limit_event
+
+	raw []byte // the line as received (for logs)
 }
 
 // resultError converts an is_error result line into an apiError.
@@ -343,7 +348,7 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 
 	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
 	cmd.Dir = cfg.WorkDir
-	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Env = append(cliBaseEnv(os.Environ(), cfg.EnvKeep), extraEnv...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
 
@@ -398,6 +403,9 @@ func (p *cliProcess) next() (cliLine, error) {
 			if jerr := json.Unmarshal(raw, &line); jerr != nil {
 				debugLog("Skipping non-JSON CLI output: %s", truncate(string(raw), 200))
 			} else {
+				if line.Type == "system" {
+					line.raw = append([]byte(nil), raw...)
+				}
 				if debugMode && line.Type != "stream_event" {
 					debugLog("CLI line: %s", truncate(string(raw), 300))
 				}
