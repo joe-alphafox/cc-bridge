@@ -30,6 +30,8 @@ type Config struct {
 	ToolMode       string        // "native" (default) or "emulate"
 	QueueTimeout   time.Duration // longest wait for a free CLI slot before 529 overloaded_error
 	EnvKeep        []string      // extra variable names passed to the CLI despite cliBaseEnv
+	CacheTTL       string        // prompt cache lifetime for the CLI: "1h", "5m" or "auto" (the CLI decides)
+	Trace          bool          // log each request's structure (hashes only)
 }
 
 // runSpec describes one CLI invocation.
@@ -349,6 +351,9 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
 	cmd.Dir = cfg.WorkDir
 	cmd.Env = append(cliBaseEnv(os.Environ(), cfg.EnvKeep), extraEnv...)
+	if cfg.CacheTTL != "" && cfg.CacheTTL != "auto" {
+		cmd.Env = append(cmd.Env, "CLAUDE_CODE_PROMPT_CACHE_TTL="+cfg.CacheTTL)
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
 

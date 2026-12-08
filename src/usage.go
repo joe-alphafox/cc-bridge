@@ -90,11 +90,16 @@ func (u *usageTracker) retryAfter() int {
 	return int(best - now)
 }
 
+// recentEvents returns the recorded events whose window has not reset yet.
 func (u *usageTracker) recentEvents() map[string]rateLimitSeen {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	now := time.Now().Unix()
 	out := make(map[string]rateLimitSeen, len(u.events))
 	for k, v := range u.events {
+		if v.ResetsAt > 0 && v.ResetsAt <= now {
+			continue // that window has reset
+		}
 		out[k] = v
 	}
 	return out

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+### Prompt cache
+- Mid-conversation `system` messages from Claude Code stay where they are in the conversation (appended to the user message before them as `<client_system_message>`) instead of being merged into the system prompt. Claude Code puts content that changes during a session there, and each change used to rewrite the whole history to the cache.
+- The CLI requests the 1-hour prompt cache explicitly (`CC_BRIDGE_CACHE_TTL`, default `1h`), so the cache also survives breaks longer than 5 minutes. Cache writes kept for an hour are counted on `/stats` (`cache_creation_1h`); a request that wrote to the 5-minute cache shows `cache_write_5m` in its log line.
+- `CC_BRIDGE_TRACE=true` logs each request's structure (hashes of system prompt, tools and messages, no content), to see what changed when a request misses the cache.
+
+### Operations
+- Restarts let running requests finish: the service unit uses `KillMode=mixed` (the CLI processes are no longer killed at once) and the bridge waits up to `CC_BRIDGE_SHUTDOWN_TIMEOUT` (2 minutes). Reinstall the unit with `make install-service`.
+- `/usage` no longer lists rate-limit events whose window has already reset.
+
+## 0.5.0
+
+### Prompt cache
+- The client's own attribution line (`x-anthropic-billing-header: ...`, with per-prompt fields such as `cc_prompt_index` and `cch`) is removed from the system prompt; when it changed, the whole history was written to the cache again.
+
+### Subscription usage and errors
+- New `GET /usage` (API key required): the bridge account's 5-hour and 7-day windows, per-model windows and extra usage, from the CLI (no model call, cached for a minute).
+- Rate-limit events from the CLI are recorded. CLI errors get the right status: usage limit → `429` with `Retry-After`, prompt too long → `400` (Claude Code compacts), overloaded → `529`, login problems → `401`.
+
+### CLI environment
+- The CLI no longer inherits `CLAUDE*`, `ANTHROPIC_*` or `CC_BRIDGE_*` variables (a bridge started from a Claude Code shell used to pass on that session's settings, and the bridge's API key). `CLAUDE_CONFIG_DIR` is kept; `CC_BRIDGE_CLI_ENV_KEEP` keeps others.
+
 ## 0.4.1
 
 ### Speed and prompt cache

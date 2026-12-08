@@ -376,12 +376,19 @@ func (r *relay) finish(stopReason string) error {
 }
 
 func usageMap(u Usage) map[string]interface{} {
-	return map[string]interface{}{
+	m := map[string]interface{}{
 		"input_tokens":                u.InputTokens,
 		"cache_creation_input_tokens": u.CacheCreationInputTokens,
 		"cache_read_input_tokens":     u.CacheReadInputTokens,
 		"output_tokens":               u.OutputTokens,
 	}
+	if c := u.CacheCreation; c != nil {
+		m["cache_creation"] = map[string]interface{}{
+			"ephemeral_5m_input_tokens": c.Ephemeral5m,
+			"ephemeral_1h_input_tokens": c.Ephemeral1h,
+		}
+	}
+	return m
 }
 
 // mergeUsage overwrites fields that message_delta reports (cumulative values).
@@ -397,6 +404,9 @@ func mergeUsage(dst *Usage, src Usage) {
 	}
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
+	}
+	if src.CacheCreation != nil {
+		dst.CacheCreation = src.CacheCreation
 	}
 }
 
@@ -485,12 +495,16 @@ func (c *collector) response() *AnthropicResponse {
 }
 
 func usageFromMap(m map[string]interface{}) Usage {
-	return Usage{
+	u := Usage{
 		InputTokens:              toInt(m["input_tokens"]),
 		CacheCreationInputTokens: toInt(m["cache_creation_input_tokens"]),
 		CacheReadInputTokens:     toInt(m["cache_read_input_tokens"]),
 		OutputTokens:             toInt(m["output_tokens"]),
 	}
+	if c, ok := m["cache_creation"].(map[string]interface{}); ok {
+		u.CacheCreation = &CacheCreation{Ephemeral5m: max(toInt(c["ephemeral_5m_input_tokens"]), 0), Ephemeral1h: max(toInt(c["ephemeral_1h_input_tokens"]), 0)}
+	}
+	return u
 }
 
 func toInt(v interface{}) int {

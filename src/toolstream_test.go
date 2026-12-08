@@ -212,11 +212,13 @@ func TestMessages_ClaudeCodeStyleRequest(t *testing.T) {
 	}
 
 	args := f.calls()[0]
-	if !strings.Contains(args, "Primary working directory: /work") || !strings.Contains(args, "--effort medium") {
-		t.Errorf("system message / effort not passed: %s", args)
+	if strings.Contains(args, "Primary working directory") || !strings.Contains(args, "--effort medium") {
+		t.Errorf("system message must stay out of the system prompt / effort not passed: %s", args)
 	}
+	// The system message stays in place: after the user's text.
 	content := f.stdinContent()
-	if len(content) != 1 || content[0].(map[string]interface{})["text"] != "检查环境" {
-		t.Errorf("system message should not appear in the user turn: %v", content)
+	text0, _ := content[0].(map[string]interface{})["text"].(string)
+	if len(content) != 1 || !strings.HasPrefix(text0, "检查环境") || !strings.Contains(text0, "<client_system_message>\n# Environment\nPrimary working directory: /work\n</client_system_message>") {
+		t.Errorf("system message not kept in the user turn: %v", content)
 	}
 }
