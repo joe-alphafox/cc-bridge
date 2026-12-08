@@ -196,3 +196,28 @@ func TestTraceRequest_HashesIgnoreCacheControl(t *testing.T) {
 		t.Error("cache_control changes the hash")
 	}
 }
+
+func TestSystemSectionsDiff(t *testing.T) {
+	a := systemSections("x-anthropic-billing-header:\n\nIntro.\n# Tone\nBe nice.\n# Environment\ncwd: /a\n")
+	b := systemSections("x-anthropic-billing-header:\n\nIntro.\n# Tone\nBe nice.\n# Environment\ncwd: /a/b\n## Deferred tools\nfoo\n")
+	got := diffSections(a, b)
+	if !strings.Contains(got, `~"# Environment"`) || !strings.Contains(got, `+"## Deferred tools"`) || strings.Contains(got, "Tone") || strings.Contains(got, "cwd") {
+		t.Errorf("diff = %s", got)
+	}
+	if diffSections(a, a) != "" {
+		t.Error("identical prompts must not differ")
+	}
+}
+
+func TestBlockTypes(t *testing.T) {
+	c := []interface{}{
+		map[string]interface{}{"type": "tool_result", "content": []interface{}{map[string]interface{}{"type": "image"}}},
+		map[string]interface{}{"type": "text"}, map[string]interface{}{"type": "image"},
+	}
+	if got := blockTypes(c); got != "(r:i,t,i)" {
+		t.Errorf("blockTypes = %s", got)
+	}
+	if blockTypes("hi") != "(t)" {
+		t.Error("string content")
+	}
+}

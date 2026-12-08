@@ -32,6 +32,7 @@ type server struct {
 	catalog modelCatalog
 	stats   *serverStats
 	usage   *usageTracker
+	trace   traceState
 }
 
 func newServer(cfg Config) *server {
@@ -155,7 +156,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	system := strings.TrimSpace(strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n"))
 	if s.cfg.Trace {
-		traceRequest(r, req, messages, withRelayNotice(system), countRole(req.Messages, "system"))
+		s.traceRequest(r, req, messages, withRelayNotice(system), countRole(req.Messages, "system"))
 	}
 	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
 	spec := runSpec{Model: primary, Effort: resolveEffort(req), MaxTokens: req.MaxTokens}
