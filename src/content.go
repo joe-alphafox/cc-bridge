@@ -195,13 +195,23 @@ const relayNotice = "<relay_notice>This conversation is relayed from a remote cl
 // thread is never continued and the whole conversation history is written to
 // the prompt cache again on each request. The line is inert text; the CLI
 // still sends its own attribution header.
+//
+// The client's own attribution line is removed and only the bare marker is
+// kept: it carries per-prompt fields (cc_prompt_index, cc_prompt_id, cch, ...)
+// and sits inside a cached system block, so passing it through would rewrite
+// the whole history to the cache on every new user prompt.
 const relayMarker = "x-anthropic-billing-header:"
 
 // withRelayNotice returns the system prompt sent to the CLI.
 func withRelayNotice(system string) string {
-	if !strings.HasPrefix(strings.TrimLeft(system, " \t\r\n"), relayMarker) {
-		system = strings.TrimSpace(relayMarker + "\n\n" + system)
+	lines := strings.Split(system, "\n")
+	kept := lines[:0]
+	for _, l := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(l), relayMarker) {
+			kept = append(kept, l)
+		}
 	}
+	system = strings.TrimSpace(relayMarker + "\n\n" + strings.TrimSpace(strings.Join(kept, "\n")))
 	return system + "\n\n" + relayNotice
 }
 

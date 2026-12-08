@@ -81,17 +81,16 @@ func (s *server) handleWebSearch(w http.ResponseWriter, r *http.Request, req Ant
 	defer s.release()
 
 	var resp *AnthropicResponse
-	resp, err = runWebSearch(ctx, s.cfg, spec)
+	resp, err = runWebSearch(ctx, s.cfg, s.usage, spec)
 	if err != nil && fallback != "" && fallback != spec.Model && isModelNotFound(err) {
 		log.Printf("Model %q not available, retrying with %q", spec.Model, fallback)
 		spec.Model = fallback
-		resp, err = runWebSearch(ctx, s.cfg, spec)
+		resp, err = runWebSearch(ctx, s.cfg, s.usage, spec)
 	}
 	if err != nil {
 		s.logRunError(ctx, err)
 		if ctx.Err() == nil {
-			ae := asAPIError(err)
-			writeErrorResponse(w, ae.Status, ae.Type, ae.Message)
+			writeAPIError(w, asAPIError(err))
 		}
 		return
 	}
@@ -112,7 +111,7 @@ type webSearchToolResult struct {
 }
 
 // runWebSearch lets the CLI run its whole search loop and collects the result.
-func runWebSearch(ctx context.Context, cfg Config, spec runSpec) (*AnthropicResponse, error) {
+func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec) (*AnthropicResponse, error) {
 	p, err := startCLI(ctx, cfg, spec)
 	if err != nil {
 		return nil, err
@@ -132,6 +131,7 @@ func runWebSearch(ctx context.Context, cfg Config, spec runSpec) (*AnthropicResp
 		}
 		return resp
 	}
+	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()
 		if err == io.EOF {
@@ -140,6 +140,7 @@ func runWebSearch(ctx context.Context, cfg Config, spec runSpec) (*AnthropicResp
 		if err != nil {
 			return nil, newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
 		}
+		u.observe(line, &errKind)
 		switch line.Type {
 		case "stream_event":
 			// Usage is summed over the model's API calls. The run ends at the
@@ -200,7 +201,7 @@ func runWebSearch(ctx context.Context, cfg Config, spec runSpec) (*AnthropicResp
 			searches = append(searches, webSearchBlocks(res)...)
 		case "result":
 			if line.IsError {
-				return nil, line.resultError()
+				return nil, u.resultError(line, errKind)
 			}
 			if line.Usage != nil {
 				total = *line.Usage

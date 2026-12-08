@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -66,6 +67,7 @@ func main() {
 		SessionDir:     sessionDir,
 		ToolMode:       getEnvOrDefault("CC_BRIDGE_TOOL_MODE", "native"),
 		QueueTimeout:   getEnvDuration("CC_BRIDGE_QUEUE_TIMEOUT", 60*time.Second),
+		EnvKeep:        strings.Split(os.Getenv("CC_BRIDGE_CLI_ENV_KEEP"), ","),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())

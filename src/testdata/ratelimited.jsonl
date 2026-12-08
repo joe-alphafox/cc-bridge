@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","model":"claude-haiku-5-5"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":4102444800,"utilization":100}}
+{"type":"assistant","error":"rate_limit","is_api_error_message":true,"message":{"id":"x","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your limit · resets 3pm"}]}}
+{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 3pm","stop_reason":"stop_sequence","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}
