@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+### Diagnostics
+- The request trace (`CC_BRIDGE_TRACE=true`) shows each message's block types (`t` text, `i` image, `d` document, `u` tool_use, `r` tool_result, `r:i` tool result with an image, `k` thinking).
+- When a session's system prompt changes, the trace logs which sections changed (Markdown heading and old/new size; no content), e.g. `system prompt changed: ~"# Environment" (822→824)`.
+
 ## 0.6.0
 
 ### Prompt cache
