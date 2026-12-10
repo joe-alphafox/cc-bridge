@@ -6,6 +6,9 @@
 - On Linux the CLI sandbox is now on by default (`CC_BRIDGE_SANDBOX` defaults to `bwrap`; other systems default to `off`). Without a working bubblewrap the bridge does not start; install it (`install.sh` does) or set `CC_BRIDGE_SANDBOX=off`.
 - New `--check`: checks that the Claude CLI runs (in the sandbox, if enabled), prints the result and exits.
 
+### Agents no longer think every tool call was interrupted
+- In native mode the CLI resumes the conversation as an interrupted turn and, whenever the last message carries tool results (every step of an agent loop), adds "Continue from where you left off." after them. Claude Code uses that line when a session was interrupted, restarted or moved, so long-running agents started each step with "Picking up where I left off", re-checked their working directory and repeated summaries. The relay note at the end of such a message now says the line comes from the bridge and means nothing happened in between. (Sending the tool results as new input instead is not possible: the CLI then replaces them with a synthetic "[Tool call interrupted]" result.)
+
 ### One-line installer
 - `install.sh` (Linux) installs or upgrades everything: system packages (bubblewrap, git, curl, tar, ca-certificates), a Go toolchain if needed (checksum verified), the Claude Code CLI and its login, the build (checked with `--check` before anything is replaced; the previous binary is kept as `ccbridge.prev`), the env file with a random API key, the systemd user service with start at boot, and a health check. `curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash`
 - New installs listen on `0.0.0.0` (with the API key) so the bridge is reachable on the LAN; `--host 127.0.0.1` keeps it local.
