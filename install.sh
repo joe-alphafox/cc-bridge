@@ -3,6 +3,7 @@
 # user service, with the bubblewrap sandbox and everything it needs.
 #
 #   curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
+#   ... | bash -s -- --tunnel bridge.example.com   # fixed URL on your domain
 #   ./install.sh [options]          # from a checkout: builds that checkout
 #
 # Steps (each one is skipped when already done, so running it again upgrades):
@@ -14,8 +15,8 @@
 #   6. Claude Code CLI (official installer) and its login
 #   7. ~/.local/bin/ccbridge, ~/.config/cc-bridge/env (random API key),
 #      systemd user unit, lingering (start at boot), restart, health check
-#   8. optional Cloudflare Tunnel (cloudflared, named tunnel on your domain or
-#      a quick tunnel) as a second user service
+#   8. Cloudflare Tunnel as a second user service: an anonymous quick tunnel by
+#      default, a named tunnel on your domain with --tunnel HOSTNAME, or none
 # At the end it prints the local, LAN and tunnel URLs and the API key.
 set -euo pipefail
 
@@ -49,13 +50,18 @@ Usage: install.sh [options]
   --no-service       build, check and install the binary only (no systemd service)
   --no-login         do not start the Claude login when the CLI is logged out
   --tunnel VALUE     Cloudflare Tunnel for a public HTTPS URL:
+                       quick     anonymous trycloudflare.com URL, no account
+                                 needed (the default). For testing: Cloudflare
+                                 does not support streaming (SSE) on it and
+                                 gives no uptime guarantee; the URL changes
+                                 when the tunnel restarts
                        HOSTNAME  e.g. bridge.example.com on a domain in your
-                                 Cloudflare account: fixed URL; the first run
-                                 asks you to authorize cloudflared in a browser
-                       quick     temporary trycloudflare.com URL that changes on
-                                 every restart (rate-limited; for testing)
+                                 Cloudflare account: fixed URL, streaming works;
+                                 the first run asks you to authorize cloudflared
+                                 in a browser
                        none      no tunnel (removes one set up by this script)
-                     Default: the tunnel set up before; asked when interactive.
+                     Default: the tunnel chosen before (CC_BRIDGE_TUNNEL in the
+                     env file), else an existing tunnel service, else quick.
   --tunnel-name NAME name of the Cloudflare tunnel (default: cc-bridge)
   -h, --help         show this help
 EOF
@@ -372,9 +378,9 @@ existing_tunnel() {
   fi
 }
 
-# choose_tunnel decides the tunnel before the long steps, so the question
-# comes first: --tunnel, else the previous choice, else an existing tunnel
-# service, else ask (interactive) or none.
+# choose_tunnel decides the tunnel: --tunnel, else the previous choice
+# (CC_BRIDGE_TUNNEL in the env file), else an existing tunnel service, else
+# an anonymous quick tunnel.
 choose_tunnel() {
   [ "$NO_SERVICE" -eq 0 ] || { TUNNEL=none; return; }
   if [ -z "$TUNNEL" ]; then
@@ -383,17 +389,7 @@ choose_tunnel() {
   if [ -z "$TUNNEL" ]; then
     TUNNEL="$(existing_tunnel)"
   fi
-  if [ -z "$TUNNEL" ] && (: </dev/tty >/dev/tty) 2>/dev/null; then
-    {
-      printf '\n%sCloudflare Tunnel%s (public HTTPS URL for the bridge):\n' "$C_B" "$C_0"
-      printf '  - a hostname on a domain in your Cloudflare account (e.g. bridge.example.com): fixed URL\n'
-      printf '  - quick: temporary URL that changes on every restart\n'
-      printf '  - Enter: no tunnel\n'
-      printf 'Tunnel: '
-    } >/dev/tty
-    read -r TUNNEL </dev/tty || TUNNEL=""
-  fi
-  TUNNEL="${TUNNEL:-none}"
+  TUNNEL="${TUNNEL:-quick}"
   validate_tunnel
 }
 
@@ -579,23 +575,32 @@ setup_tunnel() {
     elif [ -f "$unit" ]; then
       warn "left $unit alone (not set up by this script)"
     else
-      info "none (--tunnel HOSTNAME gives the bridge a public HTTPS URL)"
+      info "none (--tunnel quick or --tunnel HOSTNAME gives the bridge a public HTTPS URL)"
     fi
     env_set CC_BRIDGE_TUNNEL none
     return
   fi
 
   ensure_cloudflared
-  local port execstart t0 i log code
+  local port execstart restart_sec content t0 i log code keep=0
   port="$(env_get CC_BRIDGE_PORT)"; port="${port:-8321}"
   if [ "$TUNNEL" = quick ]; then
-    warn "quick tunnel: the URL changes on every restart, and Cloudflare rate-limits new ones; use --tunnel HOSTNAME for a fixed URL"
-    execstart="$CLOUDFLARED tunnel --no-autoupdate --url http://localhost:$port"
+    info "anonymous quick tunnel (no Cloudflare account; --tunnel HOSTNAME for a fixed URL on your domain)"
+    # An empty config of our own: otherwise cloudflared also loads
+    # ~/.cloudflared/config.yml (e.g. left by a named tunnel), whose ingress
+    # rules then answer every request to the quick tunnel with 404.
+    TUNNEL_CONFIG="$CONFIG_DIR/cloudflared-quick.yml"
+    printf '# Quick tunnel (written by install.sh): no settings, so that\n# ~/.cloudflared/config.yml is not used\n' > "$TUNNEL_CONFIG"
+    execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG --url http://localhost:$port"
+    # Each restart asks Cloudflare for a new quick tunnel, and those requests
+    # are rate-limited (HTTP 429): retry slowly.
+    restart_sec=60
   else
     named_tunnel "$port"
     execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG run $TUNNEL_NAME"
+    restart_sec=10
   fi
-  cat > "$unit" <<EOF
+  content="$(cat <<EOF
 $TUNNEL_MARK (--tunnel $TUNNEL)
 [Unit]
 Description=Cloudflare Tunnel for CC-Bridge ($TUNNEL)
@@ -605,11 +610,19 @@ Wants=cc-bridge.service network-online.target
 [Service]
 ExecStart=$execstart
 Restart=always
-RestartSec=10
+RestartSec=$restart_sec
 
 [Install]
 WantedBy=default.target
 EOF
+)"
+  # A running quick tunnel whose unit is unchanged keeps running: restarting
+  # it would change its URL (and ask Cloudflare for a new one).
+  if [ "$TUNNEL" = quick ] && [ -f "$unit" ] && [ "$(cat "$unit")" = "$content" ] \
+    && user_systemctl is-active -q "$TUNNEL_UNIT" 2>/dev/null; then
+    keep=1
+  fi
+  printf '%s\n' "$content" > "$unit"
   # cc-bridge-url prints the current public URL (a quick tunnel's changes).
   if [ "$TUNNEL" = quick ]; then
     printf '#!/bin/sh\n# Current public URL of the CC-Bridge quick tunnel (written by install.sh)\njournalctl --user -u %s -o cat --no-pager -n 1000 | grep -oE '"'"'https://[a-z0-9-]+\\.trycloudflare\\.com'"'"' | tail -n1\n' "$TUNNEL_UNIT" > "$BIN_DIR/cc-bridge-url"
@@ -622,7 +635,13 @@ EOF
   t0="$(date +%s)"
   user_systemctl daemon-reload
   user_systemctl enable -q "$TUNNEL_UNIT"
-  user_systemctl restart "$TUNNEL_UNIT"
+  if [ "$keep" -eq 1 ]; then
+    # Look for the URL since the running tunnel started.
+    t0="$(date -d "$(user_systemctl show -p ActiveEnterTimestamp --value "$TUNNEL_UNIT")" +%s 2>/dev/null || echo 0)"
+    ok "quick tunnel already running (not restarted, so its URL stays)"
+  else
+    user_systemctl restart "$TUNNEL_UNIT"
+  fi
   for i in $(seq 1 45); do
     log="$(journalctl --user -u "$TUNNEL_UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null || true)"
     if [ "$TUNNEL" = quick ]; then
@@ -638,7 +657,11 @@ EOF
   done
   if [ -z "${TUNNEL_URL:-}" ]; then
     printf '%s\n' "$log" | tail -n 8 >&2
-    warn "the tunnel did not connect yet; see: journalctl --user -u ${TUNNEL_UNIT%.service} -e"
+    if printf '%s\n' "$log" | grep -q 'status 429'; then
+      warn "Cloudflare is rate-limiting new quick tunnels from this machine (HTTP 429); the service retries every minute (cc-bridge-url prints the URL once it is up), or use --tunnel HOSTNAME"
+    else
+      warn "the tunnel did not connect yet; see: journalctl --user -u ${TUNNEL_UNIT%.service} -e"
+    fi
     return
   fi
   ok "connected: $TUNNEL_URL"
@@ -680,11 +703,11 @@ summary() {
       info "${C_B}LAN:${C_0}      http://$host:$port" ;;
   esac
   if [ -n "${TUNNEL_URL:-}" ]; then
-    info "${C_B}Tunnel:${C_0}   $TUNNEL_URL$([ "$TUNNEL" = quick ] && echo '  (changes on restart: run cc-bridge-url for the current one)')"
+    info "${C_B}Tunnel:${C_0}   $TUNNEL_URL$([ "$TUNNEL" = quick ] && echo '  (anonymous quick tunnel)')"
   elif [ "$TUNNEL" != none ]; then
-    info "${C_B}Tunnel:${C_0}   not connected yet (journalctl --user -u ${TUNNEL_UNIT%.service} -e)"
+    info "${C_B}Tunnel:${C_0}   not connected yet ($([ "$TUNNEL" = quick ] && echo 'run cc-bridge-url later; ')journalctl --user -u ${TUNNEL_UNIT%.service} -e)"
   else
-    info "${C_B}Tunnel:${C_0}   none (run again with --tunnel bridge.example.com)"
+    info "${C_B}Tunnel:${C_0}   none (run again with --tunnel quick or --tunnel bridge.example.com)"
   fi
   if [ -n "$key" ]; then info "${C_B}API key:${C_0}  $key"; else info "${C_B}API key:${C_0}  none (local use only)"; fi
   base="${TUNNEL_URL:-$SERVICE_URL}"
@@ -695,6 +718,15 @@ summary() {
   info "SDKs: base URL $base, API key as above"
   printf '\n'
   info "settings: $ENV_FILE   logs: journalctl --user -u cc-bridge -f   upgrade: run this script again"
+  if [ "$TUNNEL" = quick ]; then
+    printf '\n'
+    warn "${C_B}The tunnel is an anonymous Cloudflare quick tunnel, meant for testing:${C_0}"
+    warn "  - streaming is not supported: Cloudflare does not support Server-Sent Events on quick"
+    warn "    tunnels, so streaming requests (\"stream\": true: Claude Code, most agents) may break"
+    warn "  - no uptime guarantee, and a new URL whenever the tunnel restarts (cc-bridge-url prints the current one)"
+    warn "  For a fixed URL with streaming, use a domain in your Cloudflare account:"
+    warn "    run this script again with --tunnel bridge.example.com (the choice is remembered)"
+  fi
   [ "${LOGGED_IN:-0}" -eq 1 ] || warn "log in before use: claude auth login"
 }
 

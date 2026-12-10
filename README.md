@@ -132,8 +132,9 @@ echo "Hello" | claude -p --model haiku --output-format json
 ### Linux: one-line install (recommended)
 
 ```bash
+# with an anonymous Cloudflare quick tunnel (temporary public URL, for testing):
 curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
-# with a public HTTPS URL on your Cloudflare domain:
+# with a fixed public HTTPS URL on your Cloudflare domain:
 curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash -s -- --tunnel bridge.example.com
 ```
 
@@ -146,9 +147,11 @@ The installer sets up everything as a systemd user service, with the CLI sandbox
 5. installs the Claude Code CLI with the official installer if missing, and starts `claude auth login` when it is logged out
 6. installs `~/.local/bin/ccbridge` (the previous one is kept as `ccbridge.prev`), creates `~/.config/cc-bridge/env` (listening on `0.0.0.0` with a random API key), installs the service unit, enables start at boot (`loginctl enable-linger`), restarts the service and waits for `/health`
 7. Cloudflare Tunnel, as a second user service (`cc-bridge-tunnel`), installing `cloudflared` if needed:
-   - `--tunnel bridge.example.com`: a named tunnel with a fixed URL on a domain in your Cloudflare account. The first run opens the cloudflared authorization (a link to open in any browser; pick the domain). The tunnel (`--tunnel-name`, default `cc-bridge`) and the DNS record are created, or reused when they exist; an existing DNS record of another kind is never overwritten.
-   - `--tunnel quick`: a temporary `trycloudflare.com` URL, no account needed. It changes on every restart (`cc-bridge-url` prints the current one) and Cloudflare rate-limits new ones: for testing.
-   - `--tunnel none`: no tunnel (removes one this script set up). Without `--tunnel`, the previous choice is kept; a first interactive run asks.
+   - `--tunnel quick` (the default): an anonymous `trycloudflare.com` URL, no Cloudflare account needed. Cloudflare documents quick tunnels as for testing: **Server-Sent Events are not supported, so streaming requests (Claude Code, most agents) may break**, no uptime guarantee, at most 200 in-flight requests, and a new URL whenever the tunnel restarts (`cc-bridge-url` prints the current one; running the installer again keeps a running quick tunnel). Cloudflare also rate-limits new quick tunnels (HTTP 429); the service then retries every minute.
+   - `--tunnel bridge.example.com`: a named tunnel with a fixed URL on a domain in your Cloudflare account, with streaming. The first run opens the cloudflared authorization (a link to open in any browser; pick the domain). The tunnel (`--tunnel-name`, default `cc-bridge`) and the DNS record are created, or reused when they exist; an existing DNS record of another kind is never overwritten.
+   - `--tunnel none`: no tunnel (removes one this script set up).
+
+   Without `--tunnel`, the previous choice (`CC_BRIDGE_TUNNEL` in the env file) or an existing tunnel service is kept; otherwise it is `quick`.
 
    With a tunnel the bridge is public: the API key is always required (one is added if missing). Consider [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) in front of it as well.
 

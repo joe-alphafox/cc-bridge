@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1
+
+### Installer: anonymous tunnel by default
+- Without `--tunnel` (and with no earlier choice or tunnel service), `install.sh` now sets up an anonymous Cloudflare quick tunnel: a public `trycloudflare.com` URL with no Cloudflare account. It no longer asks interactively. `--tunnel bridge.example.com` still sets up a named tunnel with a fixed URL on your domain, `--tunnel none` turns the tunnel off, and the choice is remembered (`CC_BRIDGE_TUNNEL` in the env file), so existing installs keep their tunnel.
+- Cloudflare documents quick tunnels as for testing: no Server-Sent Events (streaming requests may fail), no uptime guarantee, at most 200 in-flight requests, and a new URL whenever the tunnel restarts. The installer says so at the end and shows how to switch to a domain.
+- The quick tunnel runs with an empty config file of its own (`~/.config/cc-bridge/cloudflared-quick.yml`). Without it cloudflared also loaded `~/.cloudflared/config.yml` when one existed (e.g. from a named tunnel set up by hand), and its ingress rules answered every request to the quick tunnel with 404.
+- Running the installer again keeps a running quick tunnel whose settings did not change, so its URL stays. A quick tunnel's service retries every 60 s (Cloudflare rate-limits new quick tunnels with HTTP 429), and the installer explains a 429 instead of a generic "not connected".
+
 ## 0.9.0
 
 ### Parked CLIs: agent steps continue the same turn
