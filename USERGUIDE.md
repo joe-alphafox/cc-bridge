@@ -79,7 +79,7 @@ go version
 curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
 ```
 
-Installs bubblewrap and the other system packages, Go (if needed), the Claude Code CLI (if missing, then asks you to log in), builds CC-Bridge, checks it in the sandbox, and runs it as a systemd user service that starts at boot, listening on `0.0.0.0` with a random API key in `~/.config/cc-bridge/env`. With `--tunnel bridge.example.com` (a hostname on your Cloudflare domain) it also sets up a Cloudflare Tunnel with a fixed public HTTPS URL (`--tunnel quick`: temporary URL for testing). It ends by printing the local, LAN and tunnel URLs and the API key. Run it again to upgrade; `./install.sh --help` lists all options.
+Installs bubblewrap and the other system packages, Go (if needed), the Claude Code CLI (if missing, then asks you to log in), builds CC-Bridge, checks it in the sandbox, and runs it as a systemd user service that starts at boot, listening on `0.0.0.0` with a random API key in `~/.config/cc-bridge/env`. It also sets up a Cloudflare Tunnel for a public HTTPS URL: by default an anonymous quick tunnel (`trycloudflare.com`, no account; for testing: no streaming/SSE, no uptime guarantee, the URL changes when the tunnel restarts), or with `--tunnel bridge.example.com` (a hostname on your Cloudflare domain) a fixed URL with streaming; `--tunnel none` for no tunnel. The choice is remembered. It ends by printing the local, LAN and tunnel URLs and the API key. Run it again to upgrade; `./install.sh --help` lists all options.
 
 ### Option A: Build from Source
 
