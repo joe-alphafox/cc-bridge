@@ -34,6 +34,8 @@ type Config struct {
 	CacheTTL       string        // prompt cache lifetime for the CLI: "1h", "5m" or "auto" (the CLI decides)
 	Trace          bool          // log each request's structure (hashes only)
 	Sandbox        *sandbox      // run the CLI in a bubblewrap sandbox (nil: off)
+	ParkMax        int           // most CLIs parked between an agent's tool calls (0: parking off)
+	ParkTTL        time.Duration // how long a parked CLI waits for the tool results
 }
 
 // cliWorkDir is the CLI's working directory as the CLI sees it.
@@ -141,6 +143,12 @@ func cliEnv(spec runSpec) []string {
 			"CLAUDE_AGENT_SDK_MCP_NO_PREFIX=1",
 			// Do not shorten client tool descriptions.
 			"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=10000000",
+			// Client tool results reach the model in full (parked runs).
+			"MAX_MCP_OUTPUT_TOKENS=100000000",
+			// The client owns the conversation: a parked CLI must not
+			// compact it behind the client's back (like the API, the bridge
+			// reports a full context window to the client instead).
+			"DISABLE_AUTO_COMPACT=1",
 		)
 	}
 	return env
@@ -334,12 +342,21 @@ type cliProcess struct {
 	ctx     context.Context
 	waitErr error
 	once    sync.Once
+
+	// Client tool calls (park.go): permission requests waiting for a
+	// result, and the results the client sent, by tool_use ID. Only the
+	// goroutine reading the CLI's output uses them.
+	held    []heldPermission
+	results map[string]map[string]interface{}
+
+	progress int // stream events and results relayed so far
 }
 
-// startCLI launches the CLI for spec. The process is tied to ctx: when the
-// client goes away, the CLI is terminated.
-func startCLI(ctx context.Context, cfg Config, spec runSpec) (*cliProcess, error) {
-	p, err := startProcess(ctx, cfg, buildCLIArgs(spec), cliEnv(spec), spec.Stdin, spec.ClientTools != nil)
+// startCLI launches the CLI for spec. The process is not tied to a request
+// (a parked CLI outlives it): whoever drives it cancels it when its client
+// goes away.
+func startCLI(cfg Config, spec runSpec) (*cliProcess, error) {
+	p, err := startProcess(context.Background(), cfg, buildCLIArgs(spec), cliEnv(spec), spec.Stdin, spec.ClientTools != nil)
 	if err != nil {
 		return nil, err
 	}

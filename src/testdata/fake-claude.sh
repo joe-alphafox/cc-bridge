@@ -11,6 +11,9 @@
 #   FAKE_CLI_ENVALL    file that receives the CLAUDE_*/ENABLE_* environment
 #   FAKE_CLI_MCP_OUT   with --resume: send an MCP tools/list control request
 #                      and save the bridge's reply here
+#   FAKE_CLI_CONTROL_LOG  replay the fixture interactively: at each "#WAIT"
+#                      line, read one line from stdin (a control response)
+#                      and append it here; then wait to be killed
 model=""
 resume=""
 prev=""
@@ -37,6 +40,17 @@ elif [ -n "$FAKE_CLI_STDIN" ]; then cat > "$FAKE_CLI_STDIN"; else cat > /dev/nul
 if [ -n "$FAKE_CLI_BAD_MODEL" ] && [ "$model" = "$FAKE_CLI_BAD_MODEL" ]; then
   cat "$FAKE_CLI_BAD_FIXTURE"
   exit 1
+fi
+if [ -n "$FAKE_CLI_CONTROL_LOG" ]; then
+  while IFS= read -r line <&3; do
+    if [ "$line" = "#WAIT" ]; then
+      IFS= read -r reply || exit 1
+      printf '%s\n' "$reply" >> "$FAKE_CLI_CONTROL_LOG"
+    else
+      printf '%s\n' "$line"
+    fi
+  done 3< "$FAKE_CLI_FIXTURE"
+  exec sleep 30
 fi
 cat "$FAKE_CLI_FIXTURE"
 [ -n "$FAKE_CLI_HANG" ] && exec sleep 30

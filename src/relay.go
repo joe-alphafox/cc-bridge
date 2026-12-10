@@ -48,8 +48,9 @@ type relay struct {
 
 	stopReason    string
 	stopSequence  *string
-	sawStructure  bool // a StructuredOutput call was seen in the current message
-	sawClientTool bool // a native call to a client tool was seen
+	sawStructure  bool     // a StructuredOutput call was seen in the current message
+	sawClientTool bool     // a native call to a client tool was seen
+	clientCalls   []string // IDs of the client tool calls, in order
 
 	lastPing time.Time
 }
@@ -80,6 +81,7 @@ func (r *relay) reset(sink eventSink) {
 	r.started, r.finished, r.hasBlock = false, false, false
 	r.index, r.kind, r.next = map[int]int{}, map[int]string{}, 0
 	r.stopReason, r.stopSequence, r.sawStructure, r.sawClientTool = "", nil, false, false
+	r.clientCalls = nil
 }
 
 // finalStop are stop reasons after which the model is done; tool_use and
@@ -249,6 +251,7 @@ func (r *relay) translateBlockStart(b map[string]interface{}) (map[string]interf
 			if id == "" {
 				id = generateToolID()
 			}
+			r.clientCalls = append(r.clientCalls, id)
 			return map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": map[string]interface{}{}}, "tool"
 		}
 	}

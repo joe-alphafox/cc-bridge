@@ -33,6 +33,7 @@ type server struct {
 	stats   *serverStats
 	usage   *usageTracker
 	trace   traceState
+	parks   *parkPool
 }
 
 func newServer(cfg Config) *server {
@@ -48,7 +49,8 @@ func newServer(cfg Config) *server {
 	if cfg.QueueTimeout <= 0 {
 		cfg.QueueTimeout = 60 * time.Second
 	}
-	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats(), usage: newUsageTracker()}
+	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats(), usage: newUsageTracker(),
+		parks: newParkPool(cfg.ParkMax, cfg.ParkTTL)}
 }
 
 func (s *server) routes() http.Handler {
@@ -181,6 +183,33 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if toolsMode {
 		tools = clientMCPTools(req.Tools)
 	}
+	spec.ClientTools = tools
+	spec.System = withRelayNotice(system)
+	spec.Schema = req.JSONSchema()
+	opts.schemaMode = spec.Schema != nil
+	if tools != nil {
+		opts.clientTools = map[string]string{}
+		for _, t := range tools {
+			opts.clientTools[t.Name] = clientToolName(t.Name)
+		}
+	}
+
+	// A follow-up with the results of a parked run's tool calls continues
+	// that run; the conversation is then handed over in full only when
+	// nothing is waiting for it.
+	var park *parkTicket
+	if tools != nil && !opts.schemaMode && s.parks.enabled() {
+		if calls, results, prefix, ok := toolFollowUp(messages); ok {
+			if run := s.parks.take(calls, parkKey(spec, opts, prefix)); run != nil {
+				next := &parkTicket{key: parkKey(spec, opts, messages)}
+				if s.respondParked(w, r, req, run, results, opts, next) {
+					return
+				}
+			}
+		}
+		park = &parkTicket{key: parkKey(spec, opts, messages)}
+	}
+
 	msgs, err := sessionMessages(messages, tools != nil)
 	if err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -194,17 +223,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(path)
 
 	spec.Resume = path
-	spec.ClientTools = tools
-	spec.System = withRelayNotice(system)
-	spec.Schema = req.JSONSchema()
-	opts.schemaMode = spec.Schema != nil
-	if tools != nil {
-		opts.clientTools = map[string]string{}
-		for _, t := range tools {
-			opts.clientTools[t.Name] = clientToolName(t.Name)
-		}
-	}
-	s.respond(w, r, req, spec, fallback, opts, false)
+	s.respond(w, r, req, spec, fallback, opts, false, park)
 }
 
 // handleLegacy answers requests the CLI cannot take as a session (assistant
@@ -239,12 +258,13 @@ func (s *server) handleLegacy(w http.ResponseWriter, r *http.Request, req Anthro
 	spec.Schema = schema
 	spec.Stdin = stdin
 	opts.schemaMode = schema != nil
-	s.respond(w, r, req, spec, fallback, opts, toolsMode)
+	s.respond(w, r, req, spec, fallback, opts, toolsMode, nil)
 }
 
 // respond runs the CLI and writes the response. emulatedTools converts tool
-// call JSON in the reply into tool_use blocks.
-func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool) {
+// call JSON in the reply into tool_use blocks. With park, a run that ends
+// with client tool calls is parked instead of stopped.
+func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool, park *parkTicket) {
 	ctx := r.Context()
 	rec := newRequestRecord(r, req)
 	rec.mode = "native"
@@ -268,7 +288,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 		if emulatedTools {
 			sink = newToolStreamer(sse)
 		}
-		if err = s.run(ctx, spec, fallback, opts, &meter{out: sink, rec: rec}); err != nil {
+		if err = s.run(ctx, spec, fallback, opts, &meter{out: sink, rec: rec}, park); err != nil {
 			s.logRunError(ctx, err)
 			sse.fail(err)
 		}
@@ -277,7 +297,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 
 	// Everything else is collected first.
 	col := newCollector()
-	if err = s.run(ctx, spec, fallback, opts, col); err != nil {
+	if err = s.run(ctx, spec, fallback, opts, col, park); err != nil {
 		s.logRunError(ctx, err)
 		writeAPIError(w, asAPIError(err))
 		return
@@ -294,6 +314,63 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 		return
 	}
 	writeJSON(w, resp)
+}
+
+// respondParked continues a parked run with the client's tool results. It
+// returns false, having written nothing, when the run cannot continue (e.g.
+// the CLI died while parked): the request is then answered from the session
+// file.
+func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req AnthropicRequest, run *parkedRun, results map[string]map[string]interface{}, opts relayOptions, next *parkTicket) bool {
+	ctx := r.Context()
+	p := run.p
+	rec := newRequestRecord(r, req)
+	rec.mode = "parked"
+	if err := s.acquire(ctx); err != nil {
+		// Waiting again for a slot to resume from the session file would
+		// not help: answer like any request that got no slot.
+		p.stop()
+		s.finishRequest(ctx, rec, err)
+		s.writeAcquireError(w, ctx, err)
+		return true
+	}
+	defer s.release()
+	if err := p.deliver(results); err != nil {
+		log.Printf("Parked CLI for %s is gone (%v), resuming from the session file", run.calls, err)
+		p.stop()
+		return false
+	}
+	debugLog("Continuing parked CLI with the results of %s", run.calls)
+	var sse *sseSink
+	var sink eventSink
+	col := newCollector()
+	if req.Stream {
+		sse = newSSESink(w)
+		sink = &meter{out: sse, rec: rec}
+	} else {
+		sink = col
+	}
+	before := p.progress
+	_, err := s.drive(ctx, p, opts, sink, next)
+	if err != nil && ctx.Err() == nil && p.progress == before && (sse == nil || !sse.started) {
+		log.Printf("Parked CLI for %s ended without output (%v), resuming from the session file", run.calls, err)
+		return false
+	}
+	defer func() { s.finishRequest(ctx, rec, err) }()
+	if err != nil {
+		s.logRunError(ctx, err)
+		if sse != nil {
+			sse.fail(err)
+		} else {
+			writeAPIError(w, asAPIError(err))
+		}
+		return true
+	}
+	if sse == nil {
+		resp := col.response()
+		rec.observeResponse(resp)
+		writeJSON(w, resp)
+	}
+	return true
 }
 
 // writeAcquireError answers a request that got no CLI slot.
@@ -314,26 +391,47 @@ func (s *server) logRunError(ctx context.Context, err error) {
 
 // run executes the request, retrying once with the family alias when the
 // exact model ID is unknown to the CLI and nothing has been sent yet.
-func (s *server) run(ctx context.Context, spec runSpec, fallback string, opts relayOptions, sink eventSink) error {
-	emitted, err := s.runOnce(ctx, spec, opts, sink)
+func (s *server) run(ctx context.Context, spec runSpec, fallback string, opts relayOptions, sink eventSink, park *parkTicket) error {
+	emitted, err := s.runOnce(ctx, spec, opts, sink, park)
 	if err != nil && !emitted && fallback != "" && fallback != spec.Model && isModelNotFound(err) {
 		log.Printf("Model %q not available, retrying with %q", spec.Model, fallback)
 		spec.Model = fallback
-		_, err = s.runOnce(ctx, spec, opts, sink)
+		_, err = s.runOnce(ctx, spec, opts, sink, park)
 	}
 	return err
 }
 
+// parkTicket allows a run to be parked when it ends with client tool calls.
+type parkTicket struct {
+	key string // parkKey of the conversation the run answers
+}
+
 // runOnce runs the CLI once and relays a single assistant message to sink.
 // It reports whether anything was sent to sink.
-func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, sink eventSink) (bool, error) {
-	p, err := startCLI(ctx, s.cfg, spec)
+func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, sink eventSink, park *parkTicket) (bool, error) {
+	p, err := startCLI(s.cfg, spec)
 	if err != nil {
 		return false, err
 	}
-	// Stop the CLI as soon as we are done with it. The CLI would otherwise
-	// keep going (e.g. auto-continue after max_tokens), spending quota.
-	defer p.stop()
+	return s.drive(ctx, p, opts, sink, park)
+}
+
+// drive relays the CLI's next assistant message to sink, then stops the CLI,
+// or parks it when the message ends with client tool calls and park allows
+// it. It reports whether anything was sent to sink.
+func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, sink eventSink, park *parkTicket) (bool, error) {
+	// The CLI goes when the client does.
+	detach := context.AfterFunc(ctx, p.cancel)
+	parked := false
+	defer func() {
+		detach()
+		if !parked {
+			// Stop the CLI as soon as we are done with it. The CLI would
+			// otherwise keep going (e.g. auto-continue after max_tokens),
+			// spending quota.
+			p.stop()
+		}
+	}()
 
 	// In schema mode the reply is buffered per attempt, because the CLI may
 	// reject the structured output and let the model try again.
@@ -383,6 +481,9 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 			return emitted(), newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
 		}
 		s.usage.observe(line, &errKind)
+		if line.Type == "stream_event" || line.Type == "result" {
+			p.progress++
+		}
 
 		switch line.Type {
 		case "stream_event":
@@ -394,9 +495,15 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 				continue
 			}
 			if rl.sawClientTool {
-				// The model called a client tool natively; hand it over
-				// before the CLI reports it as unknown.
-				return commit("tool_use")
+				// The model called a client tool natively; hand it over.
+				// The CLI waits for permission to run it: park it until the
+				// client sends the results, if allowed.
+				done, err := commit("tool_use")
+				if err == nil && park != nil && rl.stopReason == "tool_use" && len(rl.clientCalls) > 0 && detach() {
+					s.parks.park(p, park.key, rl.clientCalls)
+					parked = true
+				}
+				return done, err
 			}
 			if opts.schemaMode && !rl.sawStructure && (rl.stopReason == "end_turn" || rl.stopReason == "") {
 				// The model answered in plain text; the CLI will ask it again

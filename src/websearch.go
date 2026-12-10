@@ -112,11 +112,12 @@ type webSearchToolResult struct {
 
 // runWebSearch lets the CLI run its whole search loop and collects the result.
 func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec) (*AnthropicResponse, error) {
-	p, err := startCLI(ctx, cfg, spec)
+	p, err := startCLI(cfg, spec)
 	if err != nil {
 		return nil, err
 	}
 	defer p.stop()
+	defer context.AfterFunc(ctx, p.cancel)()
 
 	resp := &AnthropicResponse{ID: generateMessageID(), Type: "message", Role: "assistant", Content: []ContentBlock{}}
 	var searches []ContentBlock

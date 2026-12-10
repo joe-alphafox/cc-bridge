@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+### Parked CLIs: agent steps continue the same turn
+- When the model calls client tools, the bridge no longer stops the CLI. It returns the calls to the client as before and keeps the CLI waiting on its permission request for the first call ("parked"). When the client's next request carries the results of exactly those calls for the same conversation, the bridge grants the waiting permission requests and answers the CLI's `tools/call` requests with the client's results: the CLI continues the same turn, the way Claude Code runs its own tools. This is what Cindy does with the tools of external clients.
+- The CLI no longer resumes the conversation from a session file for every agent step, so the "Continue from where you left off." line it adds after resumed tool results (which made agents announce that they were picking up where they left off and re-check their state) is gone for these steps, and the earlier history is no longer rewritten each step. Checked against the requests the CLI sends to the API.
+- Matching is strict: the same model, effort, `max_tokens`, system prompt, tools and thinking settings, the same history up to the tool calls (`cache_control` ignored), the same call IDs, and a last message holding only their `tool_result` blocks (text, base64 images). Anything else (edited history, text or a system message next to the results, documents in results, a restarted bridge) falls back to the session file as before, so the worst case is the old behaviour. A parked CLI that died is detected and the request falls back too.
+- `CC_BRIDGE_PARK_MAX` (default `8`, `0` turns parking off) limits parked CLIs (the oldest is stopped when the pool is full); `CC_BRIDGE_PARK_TTL` (default `10m`) is how long one waits for its results. A parked CLI does not take a `--max-concurrency` slot; it uses the memory of one Claude CLI process. `/stats` shows `parking` counters and request log lines say `mode=parked`.
+- Client tool results reach the model in full: client tools carry the MCP meta `anthropic/maxResultSizeChars` (without it the CLI saves large results to a file and shows the model a 2 KB preview; seen with a 450 KB result) and the CLI gets `MAX_MCP_OUTPUT_TOKENS`. Runs with client tools set `DISABLE_AUTO_COMPACT=1`: the client owns the conversation, and a parked CLI must not compact it behind the client's back.
+- CLI processes are no longer started with the request context; the request cancels the CLI (SIGTERM, as before) through `context.AfterFunc`, so a parked CLI can outlive the request that started it. `CLAUDE_CLI_TIMEOUT` now bounds a CLI process's whole life, parked time included.
+
 ## 0.8.0
 
 ### Sandbox on by default

@@ -1,0 +1,27 @@
+{"type":"system","subtype":"init","model":"claude-haiku-5-5"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_park1","model":"claude-haiku-5-5","usage":{"input_tokens":5,"cache_read_input_tokens":100,"output_tokens":1}}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_P1","name":"get_weather","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"location\":\"Tokyo\"}"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool","tool_name":"get_weather","input":{"location":"Tokyo"},"tool_use_id":"toolu_P1"}}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_P2","name":"get_weather","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"location\":\"Paris\"}"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}}
+{"type":"stream_event","event":{"type":"message_stop"}}
+{"type":"assistant","message":{"id":"msg_park1","content":[{"type":"tool_use","id":"toolu_P1","name":"get_weather","input":{"location":"Tokyo"}}]}}
+#WAIT
+{"type":"control_request","request_id":"call_1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_weather","arguments":{"location":"Tokyo"},"_meta":{"claudecode/toolUseId":"toolu_P1","progressToken":1}}}}}
+#WAIT
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_P1","content":[{"type":"text","text":"sunny"}]}]}}
+{"type":"control_request","request_id":"perm_2","request":{"subtype":"can_use_tool","tool_name":"get_weather","input":{"location":"Paris"},"tool_use_id":"toolu_P2"}}
+#WAIT
+{"type":"control_request","request_id":"call_2","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_weather","arguments":{"location":"Paris"},"_meta":{"claudecode/toolUseId":"toolu_P2","progressToken":2}}}}}
+#WAIT
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_park2","model":"claude-haiku-5-5","usage":{"input_tokens":3,"cache_read_input_tokens":180,"output_tokens":1}}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Tokyo is sunny; Paris is rainy."}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}}}
+{"type":"stream_event","event":{"type":"message_stop"}}
+{"type":"result","subtype":"success","is_error":false,"result":"Tokyo is sunny; Paris is rainy.","stop_reason":"end_turn"}
