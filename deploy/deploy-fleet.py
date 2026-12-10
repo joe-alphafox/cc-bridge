@@ -36,10 +36,13 @@ Results (URL and API key of each machine) go to --out (default
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import os
 import re
 import shlex
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -290,13 +293,17 @@ class Machine:
         url = self.url
         deadline = time.time() + self.args.verify_timeout
         health = unauth = authed = None
+        via = []
         while time.time() < deadline:
-            health = http_status(url + "/health")
+            health = http_status(url + "/health", via=via)
             if health == 200:
                 break
             time.sleep(5)
         if health != 200:
             raise Fail(f"{url}/health: {health or 'no answer'} after {self.args.verify_timeout}s (new DNS names can take a few minutes; run again with --verify-only later)")
+        if via:
+            self.step(via[0])
+            self.notes.append("DNS not resolvable on this machine yet")
         unauth = http_status(url + "/v1/models")
         if self.result["api_key"]:
             authed = http_status(url + "/v1/models", {"x-api-key": self.result["api_key"]})
@@ -359,8 +366,43 @@ class Machine:
         return self.result
 
 
-def http_status(url, headers=None):
-    req = urllib.request.Request(url, headers={"User-Agent": "cc-bridge-deploy-fleet", **(headers or {})})
+def resolve_doh(host):
+    """IPv4 addresses of host from Cloudflare's resolver (DNS over HTTPS)."""
+    req = urllib.request.Request(f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(host)}&type=A",
+                                 headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return [a["data"] for a in json.load(r).get("Answer", []) if a.get("type") == 1]
+    except Exception:
+        return []
+
+
+def http_status(url, headers=None, via=None):
+    """HTTP status of a GET, or None. A new DNS name is often unknown to the
+    local resolver for a while (or cached as missing): then the address comes
+    from Cloudflare's resolver, and via (a list) gets a note."""
+    headers = {"User-Agent": "cc-bridge-deploy-fleet", **(headers or {})}
+    u = urllib.parse.urlsplit(url)
+    if u.scheme == "https" and u.port is None:
+        try:
+            socket.getaddrinfo(u.hostname, 443)
+        except socket.gaierror:
+            ips = resolve_doh(u.hostname)
+            if not ips:
+                return None
+            if via is not None and not via:
+                via.append(f"{u.hostname} does not resolve on this machine yet; checked via 1.1.1.1 ({ips[0]})")
+            conn = http.client.HTTPSConnection(u.hostname, timeout=15, context=ssl.create_default_context())
+            conn.sock = ssl.create_default_context().wrap_socket(
+                socket.create_connection((ips[0], 443), timeout=15), server_hostname=u.hostname)
+            try:
+                conn.request("GET", u.path or "/", headers=headers)
+                return conn.getresponse().status
+            except Exception:
+                return None
+            finally:
+                conn.close()
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status

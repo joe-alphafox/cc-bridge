@@ -628,7 +628,7 @@ token_tunnel() {
   "$CLOUDFLARED" tunnel run --help 2>/dev/null | grep -q -- '--token-file' \
     || die "$CLOUDFLARED is too old for --token-file; update cloudflared (or remove it, and this script downloads the latest)"
   TUNNEL_CONFIG="$CONFIG_DIR/cloudflared-token.yml"
-  printf '# Tunnel run with its token (written by install.sh): no settings, so that\n# ~/.cloudflared/config.yml is not used\n' > "$TUNNEL_CONFIG"
+  printf '# Tunnel run with its token (written by install.sh): a config of its own,\n# so that ~/.cloudflared/config.yml is not used; routes are set in Cloudflare\nno-autoupdate: true\n' > "$TUNNEL_CONFIG"
 }
 
 setup_tunnel() {
@@ -655,11 +655,11 @@ setup_tunnel() {
   port="$(env_get CC_BRIDGE_PORT)"; port="${port:-8321}"
   if [ "$TUNNEL" = quick ]; then
     info "anonymous quick tunnel (no Cloudflare account; --tunnel HOSTNAME for a fixed URL on your domain)"
-    # An empty config of our own: otherwise cloudflared also loads
+    # A config of our own (no ingress rules): otherwise cloudflared also loads
     # ~/.cloudflared/config.yml (e.g. left by a named tunnel), whose ingress
     # rules then answer every request to the quick tunnel with 404.
     TUNNEL_CONFIG="$CONFIG_DIR/cloudflared-quick.yml"
-    printf '# Quick tunnel (written by install.sh): no settings, so that\n# ~/.cloudflared/config.yml is not used\n' > "$TUNNEL_CONFIG"
+    printf '# Quick tunnel (written by install.sh): a config of its own, so that\n# ~/.cloudflared/config.yml is not used\nno-autoupdate: true\n' > "$TUNNEL_CONFIG"
     execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG --url http://localhost:$port"
     # Each restart asks Cloudflare for a new quick tunnel, and those requests
     # are rate-limited (HTTP 429): retry slowly.

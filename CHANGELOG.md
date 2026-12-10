@@ -14,10 +14,12 @@
   - An existing DNS record of another kind is never overwritten.
   - `--dry-run` shows what would change.
   - `--remove` stops a machine's tunnel and deletes its DNS record and tunnel.
+- A new subdomain often does not resolve yet on the machine running the script (its resolver may even have cached it as missing). The public URL check then gets the address from Cloudflare's resolver (1.1.1.1 over HTTPS) and says so.
 - The Cloudflare API token (Tunnel Edit, DNS Edit, Zone Read) stays on the machine running the script. Each machine gets only the token of its own tunnel, so it can run that tunnel and nothing else: no `cloudflared` login and no `cert.pem` on the machines.
 
 ### Installer: run an existing tunnel with its token
 - `install.sh --tunnel HOSTNAME --tunnel-token-file FILE` runs a tunnel that already exists in Cloudflare (created in the dashboard or by `deploy-fleet.py`) with its token, instead of the `cloudflared` login and tunnel creation.
+- The config files of the quick tunnel and of token mode now hold `no-autoupdate: true` instead of only a comment, which cloudflared logged as an error ("Configuration file ... was empty").
 - The token is kept in `~/.config/cc-bridge/tunnel-token` (mode 600) and used again on later runs with the same hostname. It is removed when you switch to another tunnel or to `none`.
 
 ## 0.9.1
