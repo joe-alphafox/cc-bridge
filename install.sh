@@ -4,6 +4,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
 #   ... | bash -s -- --tunnel bridge.example.com   # fixed URL on your domain
+#   ... | bash -s -- --tunnel t1.example.com --tunnel-token-file FILE
+#                    # a tunnel created in the Cloudflare dashboard or by
+#                    # deploy/deploy-fleet.py: no Cloudflare login here
 #   ./install.sh [options]          # from a checkout: builds that checkout
 #
 # Steps (each one is skipped when already done, so running it again upgrades):
@@ -31,6 +34,7 @@ NO_SERVICE=0
 NO_LOGIN=0
 TUNNEL=""
 TUNNEL_NAME="cc-bridge"
+TUNNEL_TOKEN_FILE=""
 TUNNEL_UNIT="cc-bridge-tunnel.service"
 TUNNEL_MARK="# Managed by cc-bridge install.sh"
 
@@ -63,6 +67,15 @@ Usage: install.sh [options]
                      Default: the tunnel chosen before (CC_BRIDGE_TUNNEL in the
                      env file), else an existing tunnel service, else quick.
   --tunnel-name NAME name of the Cloudflare tunnel (default: cc-bridge)
+  --tunnel-token-file FILE
+                     run a tunnel that already exists in Cloudflare (created
+                     in the dashboard, or by deploy/deploy-fleet.py) with its
+                     token, read from FILE: no cloudflared login on this
+                     machine, and the machine can only run that tunnel. Its
+                     public hostname is set in Cloudflare; pass it with
+                     --tunnel HOSTNAME. The token is kept in
+                     ~/.config/cc-bridge/tunnel-token and used on later runs
+                     with the same hostname
   -h, --help         show this help
 EOF
 }
@@ -97,6 +110,7 @@ parse_args() {
       --no-login) NO_LOGIN=1; shift ;;
       --tunnel) TUNNEL="${2:?--tunnel needs a value}"; shift 2 ;;
       --tunnel-name) TUNNEL_NAME="${2:?--tunnel-name needs a value}"; shift 2 ;;
+      --tunnel-token-file) TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file needs a value}"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -109,6 +123,12 @@ parse_args() {
     validate_tunnel
   fi
   [[ "$TUNNEL_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "--tunnel-name: use letters, digits, '.', '_' and '-'"
+  if [ -n "$TUNNEL_TOKEN_FILE" ]; then
+    case "$TUNNEL" in
+      ""|none|quick) die "--tunnel-token-file needs --tunnel HOSTNAME (the public hostname of that tunnel)" ;;
+    esac
+    [ -r "$TUNNEL_TOKEN_FILE" ] || die "--tunnel-token-file: cannot read $TUNNEL_TOKEN_FILE"
+  fi
   BIN_DIR="$PREFIX/bin"
   DATA_DIR="$PREFIX/share/cc-bridge"
   CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cc-bridge"
@@ -563,6 +583,54 @@ EOF
   ok "$TUNNEL_CONFIG"
 }
 
+# token_tunnel_id prints the tunnel ID inside the tunnel token in file $1
+# (base64 of {"a": account, "t": tunnel, "s": secret}), or nothing.
+token_tunnel_id() {
+  tr -d ' \r\n' < "$1" | base64 -d 2>/dev/null | grep -oE '"t": *"[0-9a-f-]{36}"' | grep -oE '[0-9a-f-]{36}' || true
+}
+
+# use_token_tunnel tells whether $TUNNEL runs with a tunnel token: one given
+# now (--tunnel-token-file), or the one kept for this hostname before.
+use_token_tunnel() {
+  [ -n "$TUNNEL_TOKEN_FILE" ] && return 0
+  [ -f "$CONFIG_DIR/tunnel-token" ] && [ "$(env_get CC_BRIDGE_TUNNEL_TOKEN_HOST)" = "$TUNNEL" ]
+}
+
+# forget_tunnel_token removes a kept tunnel token (another tunnel is used now).
+forget_tunnel_token() {
+  if [ -f "$CONFIG_DIR/tunnel-token" ]; then
+    rm -f "$CONFIG_DIR/tunnel-token"
+    ok "removed the tunnel token of $(env_get CC_BRIDGE_TUNNEL_TOKEN_HOST) ($CONFIG_DIR/tunnel-token)"
+  fi
+  if [ -f "$ENV_FILE" ] && grep -q '^CC_BRIDGE_TUNNEL_TOKEN_HOST=' "$ENV_FILE"; then
+    sed -i '/^CC_BRIDGE_TUNNEL_TOKEN_HOST=/d' "$ENV_FILE"
+  fi
+}
+
+# token_tunnel keeps the tunnel token in $CONFIG_DIR/tunnel-token and
+# writes an empty cloudflared config (so ~/.cloudflared/config.yml is not
+# loaded; the tunnel's routes are set in Cloudflare).
+token_tunnel() {
+  local token="$CONFIG_DIR/tunnel-token" id
+  if [ -n "$TUNNEL_TOKEN_FILE" ]; then
+    id="$(token_tunnel_id "$TUNNEL_TOKEN_FILE")"
+    [ -n "$id" ] || die "$TUNNEL_TOKEN_FILE does not hold a Cloudflare tunnel token (the long base64 string from the dashboard's \"Install connector\" command, or from deploy-fleet.py)"
+    if [ "$(cd "$(dirname "$TUNNEL_TOKEN_FILE")" && pwd -P)/$(basename "$TUNNEL_TOKEN_FILE")" != "$(cd "$CONFIG_DIR" && pwd -P)/tunnel-token" ]; then
+      (umask 077; tr -d ' \r\n' < "$TUNNEL_TOKEN_FILE" > "$token.new") && mv -f "$token.new" "$token"
+    fi
+    chmod 600 "$token"
+    env_set CC_BRIDGE_TUNNEL_TOKEN_HOST "$TUNNEL"
+  else
+    id="$(token_tunnel_id "$token")"
+    [ -n "$id" ] || die "$token does not hold a Cloudflare tunnel token; run again with --tunnel-token-file FILE"
+  fi
+  ok "tunnel $id with its token ($token); its routes are set in Cloudflare"
+  "$CLOUDFLARED" tunnel run --help 2>/dev/null | grep -q -- '--token-file' \
+    || die "$CLOUDFLARED is too old for --token-file; update cloudflared (or remove it, and this script downloads the latest)"
+  TUNNEL_CONFIG="$CONFIG_DIR/cloudflared-token.yml"
+  printf '# Tunnel run with its token (written by install.sh): a config of its own,\n# so that ~/.cloudflared/config.yml is not used; routes are set in Cloudflare\nno-autoupdate: true\n' > "$TUNNEL_CONFIG"
+}
+
 setup_tunnel() {
   step "Cloudflare Tunnel"
   local unit="$UNIT_DIR/$TUNNEL_UNIT"
@@ -578,6 +646,7 @@ setup_tunnel() {
       info "none (--tunnel quick or --tunnel HOSTNAME gives the bridge a public HTTPS URL)"
     fi
     env_set CC_BRIDGE_TUNNEL none
+    forget_tunnel_token
     return
   fi
 
@@ -586,16 +655,22 @@ setup_tunnel() {
   port="$(env_get CC_BRIDGE_PORT)"; port="${port:-8321}"
   if [ "$TUNNEL" = quick ]; then
     info "anonymous quick tunnel (no Cloudflare account; --tunnel HOSTNAME for a fixed URL on your domain)"
-    # An empty config of our own: otherwise cloudflared also loads
+    # A config of our own (no ingress rules): otherwise cloudflared also loads
     # ~/.cloudflared/config.yml (e.g. left by a named tunnel), whose ingress
     # rules then answer every request to the quick tunnel with 404.
     TUNNEL_CONFIG="$CONFIG_DIR/cloudflared-quick.yml"
-    printf '# Quick tunnel (written by install.sh): no settings, so that\n# ~/.cloudflared/config.yml is not used\n' > "$TUNNEL_CONFIG"
+    printf '# Quick tunnel (written by install.sh): a config of its own, so that\n# ~/.cloudflared/config.yml is not used\nno-autoupdate: true\n' > "$TUNNEL_CONFIG"
     execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG --url http://localhost:$port"
     # Each restart asks Cloudflare for a new quick tunnel, and those requests
     # are rate-limited (HTTP 429): retry slowly.
     restart_sec=60
+    forget_tunnel_token
+  elif use_token_tunnel; then
+    token_tunnel
+    execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG run --token-file $CONFIG_DIR/tunnel-token"
+    restart_sec=10
   else
+    forget_tunnel_token
     named_tunnel "$port"
     execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG run $TUNNEL_NAME"
     restart_sec=10
