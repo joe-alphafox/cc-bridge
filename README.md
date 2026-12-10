@@ -291,6 +291,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL` |
 | `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
+| `--sandbox` / `CC_BRIDGE_SANDBOX` | `off` | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap)): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |

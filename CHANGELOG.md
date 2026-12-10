@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+### Sandbox
+- New `CC_BRIDGE_SANDBOX=bwrap` (`--sandbox bwrap`, Linux, needs bubblewrap): every Claude CLI process runs in a sandbox. The CLI adds details about the machine it runs on to every request (working directory, scratchpad, hostname); in the sandbox they are fixed, neutral values (`/work`, `/home/user`, `bridge`), the same on every machine and after every restart, so they reveal nothing about the host and the prompt cache is kept. The CLI sees no host files besides the system directories and the Claude login, no host processes, and gets its own `/tmp`.
+- The sandbox gets a private copy of `~/.claude.json` without the per-project history; the bridge never writes the user's own file.
+- Cancelled requests still end the CLI with SIGTERM (sent to the CLI inside the sandbox).
+- Off by default. Platform, kernel version and the account email are still sent: the kernel cannot be hidden and the email comes from the login.
+
 ## 0.6.1
 
 ### Diagnostics
