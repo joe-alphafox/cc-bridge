@@ -14,6 +14,9 @@
 #   6. Claude Code CLI (official installer) and its login
 #   7. ~/.local/bin/ccbridge, ~/.config/cc-bridge/env (random API key),
 #      systemd user unit, lingering (start at boot), restart, health check
+#   8. optional Cloudflare Tunnel (cloudflared, named tunnel on your domain or
+#      a quick tunnel) as a second user service
+# At the end it prints the local, LAN and tunnel URLs and the API key.
 set -euo pipefail
 
 REPO_URL="${CC_BRIDGE_REPO:-https://github.com/joe-alphafox/cc-bridge.git}"
@@ -25,13 +28,18 @@ PORT=""
 SKIP_PACKAGES=0
 NO_SERVICE=0
 NO_LOGIN=0
+TUNNEL=""
+TUNNEL_NAME="cc-bridge"
+TUNNEL_UNIT="cc-bridge-tunnel.service"
+TUNNEL_MARK="# Managed by cc-bridge install.sh"
 
 usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
   --host ADDR        bind address written to the env file (default for a new
-                     install: 127.0.0.1; use 0.0.0.0 to listen on the network)
+                     install: 0.0.0.0, reachable on the LAN with the API key;
+                     127.0.0.1 for this machine only)
   --port PORT        port written to the env file (default for a new install: 8321)
   --ref REF          branch or tag to build when cloning (default: main)
   --repo URL         repository to clone (default: joe-alphafox/cc-bridge)
@@ -40,6 +48,15 @@ Usage: install.sh [options]
   --skip-packages    do not install system packages (only check them)
   --no-service       build, check and install the binary only (no systemd service)
   --no-login         do not start the Claude login when the CLI is logged out
+  --tunnel VALUE     Cloudflare Tunnel for a public HTTPS URL:
+                       HOSTNAME  e.g. bridge.example.com on a domain in your
+                                 Cloudflare account: fixed URL; the first run
+                                 asks you to authorize cloudflared in a browser
+                       quick     temporary trycloudflare.com URL that changes on
+                                 every restart (rate-limited; for testing)
+                       none      no tunnel (removes one set up by this script)
+                     Default: the tunnel set up before; asked when interactive.
+  --tunnel-name NAME name of the Cloudflare tunnel (default: cc-bridge)
   -h, --help         show this help
 EOF
 }
@@ -72,6 +89,8 @@ parse_args() {
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       --no-service) NO_SERVICE=1; shift ;;
       --no-login) NO_LOGIN=1; shift ;;
+      --tunnel) TUNNEL="${2:?--tunnel needs a value}"; shift 2 ;;
+      --tunnel-name) TUNNEL_NAME="${2:?--tunnel-name needs a value}"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -79,6 +98,11 @@ parse_args() {
   if [ -n "$PORT" ] && ! [[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]]; then
     die "--port must be a number between 1 and 65535"
   fi
+  if [ -n "$TUNNEL" ]; then
+    [ "$NO_SERVICE" -eq 0 ] || die "--tunnel needs the service (drop --no-service)"
+    validate_tunnel
+  fi
+  [[ "$TUNNEL_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "--tunnel-name: use letters, digits, '.', '_' and '-'"
   BIN_DIR="$PREFIX/bin"
   DATA_DIR="$PREFIX/share/cc-bridge"
   CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cc-bridge"
@@ -311,7 +335,7 @@ ensure_claude() {
 }
 
 # env_get KEY prints KEY's value from the env file.
-env_get() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1; }
+env_get() { [ -f "$ENV_FILE" ] || return 0; sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1; }
 
 # env_set KEY VALUE replaces or appends KEY in the env file.
 env_set() {
@@ -320,6 +344,57 @@ env_set() {
   else
     printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
   fi
+}
+
+# validate_tunnel normalizes and checks $TUNNEL.
+validate_tunnel() {
+  TUNNEL="$(printf '%s' "$TUNNEL" | tr '[:upper:]' '[:lower:]')"
+  TUNNEL="${TUNNEL#https://}"; TUNNEL="${TUNNEL%/}"
+  case "$TUNNEL" in
+    none|quick) ;;
+    *) [[ "$TUNNEL" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "--tunnel: \"$TUNNEL\" is not a hostname (e.g. bridge.example.com), quick or none" ;;
+  esac
+}
+
+# existing_tunnel prints the tunnel of an existing cc-bridge-tunnel unit (also
+# one set up by hand): its hostname, "quick", or nothing.
+existing_tunnel() {
+  local unit="$UNIT_DIR/$TUNNEL_UNIT" cfg
+  [ -f "$unit" ] || return 0
+  if grep -q -- '--url ' "$unit"; then
+    echo quick
+    return
+  fi
+  cfg="$(sed -n 's/.*--config \([^ ]*\).*/\1/p' "$unit" | head -n1)"
+  cfg="${cfg//%h/$HOME}"
+  if [ -n "$cfg" ] && [ -f "$cfg" ]; then
+    sed -n 's/^[ -]*hostname: *\([^ #]*\).*/\1/p' "$cfg" | head -n1
+  fi
+}
+
+# choose_tunnel decides the tunnel before the long steps, so the question
+# comes first: --tunnel, else the previous choice, else an existing tunnel
+# service, else ask (interactive) or none.
+choose_tunnel() {
+  [ "$NO_SERVICE" -eq 0 ] || { TUNNEL=none; return; }
+  if [ -z "$TUNNEL" ]; then
+    TUNNEL="$(env_get CC_BRIDGE_TUNNEL || true)"
+  fi
+  if [ -z "$TUNNEL" ]; then
+    TUNNEL="$(existing_tunnel)"
+  fi
+  if [ -z "$TUNNEL" ] && (: </dev/tty >/dev/tty) 2>/dev/null; then
+    {
+      printf '\n%sCloudflare Tunnel%s (public HTTPS URL for the bridge):\n' "$C_B" "$C_0"
+      printf '  - a hostname on a domain in your Cloudflare account (e.g. bridge.example.com): fixed URL\n'
+      printf '  - quick: temporary URL that changes on every restart\n'
+      printf '  - Enter: no tunnel\n'
+      printf 'Tunnel: '
+    } >/dev/tty
+    read -r TUNNEL </dev/tty || TUNNEL=""
+  fi
+  TUNNEL="${TUNNEL:-none}"
+  validate_tunnel
 }
 
 check_binary() {
@@ -349,19 +424,25 @@ install_binary() {
   ok "$BIN_DIR/ccbridge"
 }
 
+new_key() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
 write_env() {
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
   if [ ! -f "$ENV_FILE" ]; then
-    local key
-    key="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    (umask 077; printf 'CC_BRIDGE_HOST=%s\nCC_BRIDGE_PORT=%s\nCC_BRIDGE_API_KEY=%s\n' "${HOST:-127.0.0.1}" "${PORT:-8321}" "$key" > "$ENV_FILE")
-    NEW_KEY=1
+    (umask 077; printf 'CC_BRIDGE_HOST=%s\nCC_BRIDGE_PORT=%s\nCC_BRIDGE_API_KEY=%s\n' "${HOST:-0.0.0.0}" "${PORT:-8321}" "$(new_key)" > "$ENV_FILE")
     ok "created $ENV_FILE with a random API key"
   else
     [ -z "$HOST" ] || env_set CC_BRIDGE_HOST "$HOST"
     [ -z "$PORT" ] || env_set CC_BRIDGE_PORT "$PORT"
     ok "kept $ENV_FILE$([ -n "$HOST$PORT" ] && echo ' (host/port updated)')"
+  fi
+  # Anything reachable from outside needs the key.
+  if [ -z "$(env_get CC_BRIDGE_API_KEY)" ]; then
+    case "$(env_get CC_BRIDGE_HOST)" in
+      127.*|localhost|::1|"") [ "$TUNNEL" = none ] || { env_set CC_BRIDGE_API_KEY "$(new_key)"; ok "added a random API key (the tunnel makes the bridge public)"; } ;;
+      *) env_set CC_BRIDGE_API_KEY "$(new_key)"; ok "added a random API key (the bridge listens on the network)" ;;
+    esac
   fi
 }
 
@@ -424,22 +505,196 @@ install_service() {
   SERVICE_URL="$url"
 }
 
+ensure_cloudflared() {
+  CLOUDFLARED="$(command -v cloudflared 2>/dev/null || true)"
+  if [ -z "$CLOUDFLARED" ]; then
+    local url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$GOARCH"
+    info "cloudflared not found; downloading $url"
+    mkdir -p "$BIN_DIR"
+    curl -fsSL -o "$BIN_DIR/.cloudflared.new" "$url" || die "cannot download cloudflared"
+    chmod 755 "$BIN_DIR/.cloudflared.new"
+    if ! "$BIN_DIR/.cloudflared.new" --version >/dev/null 2>&1; then
+      rm -f "$BIN_DIR/.cloudflared.new"
+      die "the downloaded cloudflared does not run"
+    fi
+    mv -f "$BIN_DIR/.cloudflared.new" "$BIN_DIR/cloudflared"
+    CLOUDFLARED="$BIN_DIR/cloudflared"
+  fi
+  ok "$("$CLOUDFLARED" --version 2>/dev/null | head -n1) ($CLOUDFLARED)"
+}
+
+# named_tunnel sets up tunnel $TUNNEL_NAME for hostname $TUNNEL to port $1:
+# authorization (once), tunnel (created or reused), DNS record, config file.
+named_tunnel() {
+  local port="$1" cfdir="$HOME/.cloudflared" id out
+  if [ ! -f "$cfdir/cert.pem" ]; then
+    info "authorize cloudflared for your Cloudflare account: open the link below,"
+    info "choose the domain of $TUNNEL and click Authorize (this is needed once)"
+    "$CLOUDFLARED" tunnel login || die "Cloudflare authorization failed"
+  fi
+  id="$("$CLOUDFLARED" tunnel list --name "$TUNNEL_NAME" --output json 2>/dev/null | grep -m1 -oE '"id": *"[0-9a-f-]{36}"' | grep -oE '[0-9a-f-]{36}' || true)"
+  if [ -z "$id" ]; then
+    out="$("$CLOUDFLARED" tunnel create "$TUNNEL_NAME" 2>&1)" || { printf '%s\n' "$out" >&2; die "cannot create tunnel $TUNNEL_NAME"; }
+    id="$(printf '%s\n' "$out" | grep -oE 'with id [0-9a-f-]{36}' | grep -oE '[0-9a-f-]{36}')"
+    ok "created tunnel $TUNNEL_NAME ($id)"
+  else
+    ok "using tunnel $TUNNEL_NAME ($id)"
+  fi
+  [ -f "$cfdir/$id.json" ] || die "the credentials of tunnel $TUNNEL_NAME ($cfdir/$id.json) are not on this machine: it was created elsewhere. Use --tunnel-name with another name."
+  # Never overwrites an existing record. A hostname outside the authorized
+  # domain would get that domain appended; catch it.
+  out="$("$CLOUDFLARED" tunnel route dns "$TUNNEL_NAME" "$TUNNEL" 2>&1)" || {
+    printf '%s\n' "$out" >&2
+    die "cannot point $TUNNEL at the tunnel. If $TUNNEL already has a DNS record, delete it in the Cloudflare dashboard (or choose another hostname) and run this again."
+  }
+  if ! printf '%s\n' "$out" | grep -qF " $TUNNEL "; then
+    printf '%s\n' "$out" >&2
+    die "Cloudflare created a different record than $TUNNEL: the hostname is not on the domain you authorized ($cfdir/cert.pem). Delete that record, then remove cert.pem and run this again to authorize the right domain."
+  fi
+  ok "DNS: $TUNNEL -> tunnel $TUNNEL_NAME"
+  TUNNEL_CONFIG="$CONFIG_DIR/cloudflared.yml"
+  cat > "$TUNNEL_CONFIG" <<EOF
+# Cloudflare Tunnel for CC-Bridge, written by install.sh
+tunnel: $id
+credentials-file: $cfdir/$id.json
+
+ingress:
+  - hostname: $TUNNEL
+    service: http://localhost:$port
+  - service: http_status:404
+EOF
+  "$CLOUDFLARED" tunnel --config "$TUNNEL_CONFIG" ingress validate >/dev/null 2>&1 || die "invalid tunnel config $TUNNEL_CONFIG"
+  ok "$TUNNEL_CONFIG"
+}
+
+setup_tunnel() {
+  step "Cloudflare Tunnel"
+  local unit="$UNIT_DIR/$TUNNEL_UNIT"
+  if [ "$TUNNEL" = none ]; then
+    if [ -f "$unit" ] && grep -qF "$TUNNEL_MARK" "$unit"; then
+      user_systemctl disable --now -q "$TUNNEL_UNIT" || true
+      rm -f "$unit" "$BIN_DIR/cc-bridge-url"
+      user_systemctl daemon-reload
+      ok "tunnel service removed"
+    elif [ -f "$unit" ]; then
+      warn "left $unit alone (not set up by this script)"
+    else
+      info "none (--tunnel HOSTNAME gives the bridge a public HTTPS URL)"
+    fi
+    env_set CC_BRIDGE_TUNNEL none
+    return
+  fi
+
+  ensure_cloudflared
+  local port execstart t0 i log code
+  port="$(env_get CC_BRIDGE_PORT)"; port="${port:-8321}"
+  if [ "$TUNNEL" = quick ]; then
+    warn "quick tunnel: the URL changes on every restart, and Cloudflare rate-limits new ones; use --tunnel HOSTNAME for a fixed URL"
+    execstart="$CLOUDFLARED tunnel --no-autoupdate --url http://localhost:$port"
+  else
+    named_tunnel "$port"
+    execstart="$CLOUDFLARED tunnel --no-autoupdate --config $TUNNEL_CONFIG run $TUNNEL_NAME"
+  fi
+  cat > "$unit" <<EOF
+$TUNNEL_MARK (--tunnel $TUNNEL)
+[Unit]
+Description=Cloudflare Tunnel for CC-Bridge ($TUNNEL)
+After=cc-bridge.service network-online.target
+Wants=cc-bridge.service network-online.target
+
+[Service]
+ExecStart=$execstart
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+  # cc-bridge-url prints the current public URL (a quick tunnel's changes).
+  if [ "$TUNNEL" = quick ]; then
+    printf '#!/bin/sh\n# Current public URL of the CC-Bridge quick tunnel (written by install.sh)\njournalctl --user -u %s -o cat --no-pager -n 1000 | grep -oE '"'"'https://[a-z0-9-]+\\.trycloudflare\\.com'"'"' | tail -n1\n' "$TUNNEL_UNIT" > "$BIN_DIR/cc-bridge-url"
+  else
+    printf '#!/bin/sh\n# Public URL of CC-Bridge (written by install.sh)\necho https://%s\n' "$TUNNEL" > "$BIN_DIR/cc-bridge-url"
+  fi
+  chmod 755 "$BIN_DIR/cc-bridge-url"
+  env_set CC_BRIDGE_TUNNEL "$TUNNEL"
+
+  t0="$(date +%s)"
+  user_systemctl daemon-reload
+  user_systemctl enable -q "$TUNNEL_UNIT"
+  user_systemctl restart "$TUNNEL_UNIT"
+  for i in $(seq 1 45); do
+    log="$(journalctl --user -u "$TUNNEL_UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null || true)"
+    if [ "$TUNNEL" = quick ]; then
+      TUNNEL_URL="$(printf '%s\n' "$log" | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1 || true)"
+    elif printf '%s\n' "$log" | grep -q 'Registered tunnel connection'; then
+      TUNNEL_URL="https://$TUNNEL"
+    fi
+    [ -n "${TUNNEL_URL:-}" ] && break
+    if printf '%s\n' "$log" | grep -q 'status 429'; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "${TUNNEL_URL:-}" ]; then
+    printf '%s\n' "$log" | tail -n 8 >&2
+    warn "the tunnel did not connect yet; see: journalctl --user -u ${TUNNEL_UNIT%.service} -e"
+    return
+  fi
+  ok "connected: $TUNNEL_URL"
+  for i in $(seq 1 15); do
+    code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "$TUNNEL_URL/health" || true)"
+    case "$code" in
+      200) ok "$TUNNEL_URL/health is OK"; return ;;
+      302|401|403) ok "$TUNNEL_URL answers (HTTP $code: protected by Cloudflare Access)"; return ;;
+    esac
+    sleep 2
+  done
+  warn "$TUNNEL_URL/health did not answer from here yet (HTTP ${code:-none}); new DNS names can take a few minutes to resolve"
+}
+
+# lan_ip prints this machine's address on its default route.
+lan_ip() {
+  ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'
+}
+
 summary() {
-  step "Done"
-  info "$NEW_VERSION"
+  step "Done: $NEW_VERSION"
   if [ "$NO_SERVICE" -eq 1 ]; then
     info "binary: $BIN_DIR/ccbridge (no service installed; run it with: $BIN_DIR/ccbridge)"
-  else
-    info "endpoint:  $SERVICE_URL (Anthropic Messages API: /v1/messages)"
-    info "settings:  $ENV_FILE"
-    if [ "${NEW_KEY:-0}" -eq 1 ]; then
-      info "API key:   $(env_get CC_BRIDGE_API_KEY)"
-    else
-      info "API key:   in $ENV_FILE (CC_BRIDGE_API_KEY)"
-    fi
-    info "logs:      journalctl --user -u cc-bridge -f"
-    info "upgrade:   run this installer again"
+    [ "${LOGGED_IN:-0}" -eq 1 ] || warn "log in before use: claude auth login"
+    return
   fi
+  local host port key lan base
+  host="$(env_get CC_BRIDGE_HOST)"; port="$(env_get CC_BRIDGE_PORT)"; port="${port:-8321}"
+  key="$(env_get CC_BRIDGE_API_KEY)"
+  printf '\n'
+  info "${C_B}Local:${C_0}    $SERVICE_URL"
+  case "${host:-127.0.0.1}" in
+    0.0.0.0|::)
+      lan="$(lan_ip)"
+      if [ -n "$lan" ]; then info "${C_B}LAN:${C_0}      http://$lan:$port"; else info "${C_B}LAN:${C_0}      (no network address found)"; fi ;;
+    127.*|localhost|::1)
+      info "${C_B}LAN:${C_0}      not reachable: listening on $host only (run again with --host 0.0.0.0)" ;;
+    *)
+      info "${C_B}LAN:${C_0}      http://$host:$port" ;;
+  esac
+  if [ -n "${TUNNEL_URL:-}" ]; then
+    info "${C_B}Tunnel:${C_0}   $TUNNEL_URL$([ "$TUNNEL" = quick ] && echo '  (changes on restart: run cc-bridge-url for the current one)')"
+  elif [ "$TUNNEL" != none ]; then
+    info "${C_B}Tunnel:${C_0}   not connected yet (journalctl --user -u ${TUNNEL_UNIT%.service} -e)"
+  else
+    info "${C_B}Tunnel:${C_0}   none (run again with --tunnel bridge.example.com)"
+  fi
+  if [ -n "$key" ]; then info "${C_B}API key:${C_0}  $key"; else info "${C_B}API key:${C_0}  none (local use only)"; fi
+  base="${TUNNEL_URL:-$SERVICE_URL}"
+  printf '\n'
+  info "Try it:"
+  info "  curl $base/v1/messages $([ -n "$key" ] && printf -- '-H "x-api-key: %s" ' "$key")-H 'content-type: application/json' \\"
+  info "    -d '{\"model\":\"claude-haiku-5-5\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+  info "SDKs: base URL $base, API key as above"
+  printf '\n'
+  info "settings: $ENV_FILE   logs: journalctl --user -u cc-bridge -f   upgrade: run this script again"
   [ "${LOGGED_IN:-0}" -eq 1 ] || warn "log in before use: claude auth login"
 }
 
@@ -447,6 +702,7 @@ main() {
   trap 'rm -rf "${BUILD_DIR:-}"' EXIT
   parse_args "$@"
   preflight
+  choose_tunnel
   install_packages
   check_bwrap
   get_source
@@ -455,7 +711,10 @@ main() {
   ensure_claude
   check_binary
   install_binary
-  [ "$NO_SERVICE" -eq 1 ] || install_service
+  if [ "$NO_SERVICE" -eq 0 ]; then
+    install_service
+    setup_tunnel
+  fi
   summary
 }
 

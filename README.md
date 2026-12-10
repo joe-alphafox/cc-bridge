@@ -133,18 +133,26 @@ echo "Hello" | claude -p --model haiku --output-format json
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
+# with a public HTTPS URL on your Cloudflare domain:
+curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash -s -- --tunnel bridge.example.com
 ```
 
-The installer sets up everything as a systemd user service, with the CLI sandbox on:
+The installer sets up everything as a systemd user service, with the CLI sandbox on, and ends by printing the local, LAN and tunnel URLs and the API key:
 
 1. installs missing system packages (`bubblewrap`, `git`, `curl`, `tar`, `ca-certificates`; asks for `sudo`) and checks that bubblewrap can create its sandbox
 2. clones this repository to `~/.local/share/cc-bridge/src` (or builds the checkout it is run from: `./install.sh`)
 3. downloads the Go version from `go.mod` to `~/.local/share/cc-bridge/go` if none is installed (checksum verified)
 4. builds CC-Bridge and checks that the new binary runs the Claude CLI in the sandbox before replacing anything
 5. installs the Claude Code CLI with the official installer if missing, and starts `claude auth login` when it is logged out
-6. installs `~/.local/bin/ccbridge` (the previous one is kept as `ccbridge.prev`), creates `~/.config/cc-bridge/env` with a random API key, installs the service unit, enables start at boot (`loginctl enable-linger`), restarts the service and waits for `/health`
+6. installs `~/.local/bin/ccbridge` (the previous one is kept as `ccbridge.prev`), creates `~/.config/cc-bridge/env` (listening on `0.0.0.0` with a random API key), installs the service unit, enables start at boot (`loginctl enable-linger`), restarts the service and waits for `/health`
+7. Cloudflare Tunnel, as a second user service (`cc-bridge-tunnel`), installing `cloudflared` if needed:
+   - `--tunnel bridge.example.com`: a named tunnel with a fixed URL on a domain in your Cloudflare account. The first run opens the cloudflared authorization (a link to open in any browser; pick the domain). The tunnel (`--tunnel-name`, default `cc-bridge`) and the DNS record are created, or reused when they exist; an existing DNS record of another kind is never overwritten.
+   - `--tunnel quick`: a temporary `trycloudflare.com` URL, no account needed. It changes on every restart (`cc-bridge-url` prints the current one) and Cloudflare rate-limits new ones: for testing.
+   - `--tunnel none`: no tunnel (removes one this script set up). Without `--tunnel`, the previous choice is kept; a first interactive run asks.
 
-Run it again to upgrade. Options: `--host 0.0.0.0` and `--port N` (written to the env file), `--ref BRANCH`, `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`.
+   With a tunnel the bridge is public: the API key is always required (one is added if missing). Consider [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) in front of it as well.
+
+Run it again to upgrade. Other options: `--host ADDR` and `--port N` (written to the env file), `--ref BRANCH`, `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`.
 
 ### Option 1: macOS Menu Bar App (Recommended for macOS)
 

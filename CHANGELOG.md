@@ -8,6 +8,9 @@
 
 ### One-line installer
 - `install.sh` (Linux) installs or upgrades everything: system packages (bubblewrap, git, curl, tar, ca-certificates), a Go toolchain if needed (checksum verified), the Claude Code CLI and its login, the build (checked with `--check` before anything is replaced; the previous binary is kept as `ccbridge.prev`), the env file with a random API key, the systemd user service with start at boot, and a health check. `curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash`
+- New installs listen on `0.0.0.0` (with the API key) so the bridge is reachable on the LAN; `--host 127.0.0.1` keeps it local.
+- Cloudflare Tunnel (`--tunnel bridge.example.com`, `quick` or `none`): installs `cloudflared` if needed, authorizes it once, creates or reuses the named tunnel and its DNS record (never overwriting another record), writes `~/.config/cc-bridge/cloudflared.yml` and runs it as the `cc-bridge-tunnel` user service; the API key is enforced whenever a tunnel is on. The choice is remembered (`CC_BRIDGE_TUNNEL` in the env file) and an existing `cc-bridge-tunnel` service is picked up.
+- The installer ends with the local, LAN and tunnel URLs, the API key and a ready-to-run `curl` example.
 
 ## 0.7.0
 
