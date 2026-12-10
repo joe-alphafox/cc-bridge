@@ -108,6 +108,8 @@ func main() {
 		CacheTTL:       cacheTTL(getEnvOrDefault("CC_BRIDGE_CACHE_TTL", "1h")),
 		Trace:          os.Getenv("CC_BRIDGE_TRACE") == "true",
 		Sandbox:        sb,
+		ParkMax:        getEnvInt("CC_BRIDGE_PARK_MAX", 8),
+		ParkTTL:        getEnvDuration("CC_BRIDGE_PARK_TTL", 10*time.Minute),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
@@ -138,11 +140,17 @@ func main() {
 		if err := server.Shutdown(ctx); err != nil {
 			log.Printf("Could not gracefully shutdown: %v", err)
 		}
+		srv.parks.closeAll()
 		close(done)
 	}()
 
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
+	if srv.parks.enabled() {
+		log.Printf("Parking: up to %d CLIs wait %v for client tool results", srv.cfg.ParkMax, srv.parks.ttl)
+	} else {
+		log.Printf("Parking: off")
+	}
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		removeInstance(instanceDir)
@@ -187,6 +195,14 @@ func firstNonEmpty(vals ...string) string {
 func getEnvOrDefault(key, defaultVal string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
+	}
+	return defaultVal
+}
+
+// getEnvInt reads a non-negative integer, or returns defaultVal.
+func getEnvInt(key string, defaultVal int) int {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && v >= 0 {
+		return v
 	}
 	return defaultVal
 }

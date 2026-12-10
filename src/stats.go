@@ -217,6 +217,7 @@ func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"version":        Version,
 		"started_at":     st.started.UTC().Format(time.RFC3339),
 		"uptime_seconds": int64(time.Since(st.started).Seconds()),
+		"parking":        s.parks.stats(),
 		"requests": map[string]int64{
 			"total": st.requests, "ok": st.requests - st.failed - st.cancelled - st.overloaded,
 			"failed": st.failed, "cancelled": st.cancelled, "overloaded": st.overloaded,

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 )
 
@@ -11,17 +12,26 @@ import (
 // With CLAUDE_AGENT_SDK_MCP_NO_PREFIX the tools keep their own names, so the
 // model sees exactly the client's tool list.
 //
-// Nothing is ever executed on the bridge machine: the bridge stops the CLI as
-// soon as the model's message ends and returns the tool_use blocks to the
-// client. The CLI's permission request for the call is never answered, and
-// tools/call would only return an error.
+// Nothing is ever executed on the bridge machine: when the model's message
+// ends, the tool_use blocks are returned to the client. The CLI's permission
+// request for a call is held; the CLI is either stopped, or parked (park.go)
+// until the client sends the results, which are then the tools' output.
 
 // mcpTool is an MCP tool definition.
 type mcpTool struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description,omitempty"`
 	InputSchema map[string]interface{} `json:"inputSchema"`
+	Meta        map[string]interface{} `json:"_meta,omitempty"`
 }
+
+// clientToolMeta lifts the CLI's size limit for a tool's results: above it
+// the CLI saves a result to a file and shows the model a 2 KB preview, while
+// the client's tool output must reach the model as it is.
+var clientToolMeta = map[string]interface{}{"anthropic/maxResultSizeChars": 100000000}
+
+// toolUseIDMetaKey carries the tool_use ID in the CLI's tools/call requests.
+const toolUseIDMetaKey = "claudecode/toolUseId"
 
 // renamedTools are client tool names the CLI handles itself: a client tool
 // called ToolSearch (Claude Code's deferred-tool loader) would be dropped
@@ -82,7 +92,7 @@ func clientMCPTools(tools []Tool) []mcpTool {
 			desc = "This is the " + name + " tool; instructions that mention " + name + " refer to it.\n\n" + desc
 			name = renamed
 		}
-		out = append(out, mcpTool{Name: name, Description: desc, InputSchema: schema})
+		out = append(out, mcpTool{Name: name, Description: desc, InputSchema: schema, Meta: clientToolMeta})
 	}
 	return out
 }
@@ -91,7 +101,8 @@ type mcpRequest struct {
 	ID     json.RawMessage `json:"id,omitempty"`
 	Method string          `json:"method"`
 	Params struct {
-		ProtocolVersion string `json:"protocolVersion"`
+		ProtocolVersion string                 `json:"protocolVersion"`
+		Meta            map[string]interface{} `json:"_meta"`
 	} `json:"params"`
 }
 
@@ -142,36 +153,104 @@ func mcpReply(tools []mcpTool, raw json.RawMessage) map[string]interface{} {
 // answerControl replies to a control_request from the CLI.
 func (p *cliProcess) answerControl(line cliLine) {
 	var req struct {
-		Subtype    string          `json:"subtype"`
-		ServerName string          `json:"server_name"`
-		Message    json.RawMessage `json:"message"`
+		Subtype    string                 `json:"subtype"`
+		ServerName string                 `json:"server_name"`
+		Message    json.RawMessage        `json:"message"`
+		ToolUseID  string                 `json:"tool_use_id"`
+		Input      map[string]interface{} `json:"input"`
 	}
 	json.Unmarshal(line.Request, &req)
 
 	var response map[string]interface{}
-	if req.Subtype == "can_use_tool" {
-		// Never answered: the call goes back to the client and the CLI is
-		// stopped when the model's message ends.
-		debugLog("Holding CLI permission request for a client tool")
-		return
-	}
-	if req.Subtype == "mcp_message" && p.tools != nil {
+	switch {
+	case req.Subtype == "can_use_tool":
+		if _, ok := p.results[req.ToolUseID]; !ok {
+			// Held: the call goes back to the client, and the CLI is
+			// stopped or parked until the client sends the result.
+			debugLog("Holding CLI permission request for %s", req.ToolUseID)
+			p.held = append(p.held, heldPermission{requestID: line.RequestID, toolUseID: req.ToolUseID, input: req.Input})
+			return
+		}
+		response = allowResponse(line.RequestID, req.Input)
+	case req.Subtype == "mcp_message" && p.tools != nil:
 		response = map[string]interface{}{
 			"subtype": "success", "request_id": line.RequestID,
-			"response": map[string]interface{}{"mcp_response": mcpReply(p.tools, req.Message)},
+			"response": map[string]interface{}{"mcp_response": p.mcpReply(req.Message)},
 		}
-	} else {
+	default:
 		debugLog("Rejecting CLI control request %q", req.Subtype)
 		response = map[string]interface{}{
 			"subtype": "error", "request_id": line.RequestID,
 			"error": "not supported by the bridge: " + req.Subtype,
 		}
 	}
+	p.writeControl(response)
+}
+
+// heldPermission is a CLI permission request for a client tool call that
+// waits for the call's result.
+type heldPermission struct {
+	requestID string
+	toolUseID string
+	input     map[string]interface{}
+}
+
+func allowResponse(requestID string, input map[string]interface{}) map[string]interface{} {
+	if input == nil {
+		input = map[string]interface{}{}
+	}
+	return map[string]interface{}{
+		"subtype": "success", "request_id": requestID,
+		"response": map[string]interface{}{"behavior": "allow", "updatedInput": input},
+	}
+}
+
+// mcpReply answers an MCP message, with the client's result for a tools/call
+// whose result has been delivered.
+func (p *cliProcess) mcpReply(raw json.RawMessage) map[string]interface{} {
+	var req mcpRequest
+	if json.Unmarshal(raw, &req) == nil && req.Method == "tools/call" {
+		id, _ := req.Params.Meta[toolUseIDMetaKey].(string)
+		if res, ok := p.results[id]; ok && res != nil {
+			delete(p.results, id)
+			reply := map[string]interface{}{"jsonrpc": "2.0", "result": res}
+			if len(req.ID) > 0 {
+				reply["id"] = req.ID
+			}
+			return reply
+		}
+	}
+	return mcpReply(p.tools, raw)
+}
+
+// deliver hands the client's tool results to a parked CLI: held permission
+// requests for them are granted, and the following tools/call requests are
+// answered with them.
+func (p *cliProcess) deliver(results map[string]map[string]interface{}) error {
+	p.results = results
+	held := p.held[:0]
+	for _, h := range p.held {
+		if _, ok := results[h.toolUseID]; !ok {
+			held = append(held, h)
+			continue
+		}
+		if err := p.writeControl(allowResponse(h.requestID, h.input)); err != nil {
+			return err
+		}
+	}
+	p.held = held
+	return nil
+}
+
+// writeControl sends a control_response to the CLI.
+func (p *cliProcess) writeControl(response map[string]interface{}) error {
 	if p.stdin == nil {
-		return
+		return io.ErrClosedPipe
 	}
 	msg, _ := json.Marshal(map[string]interface{}{"type": "control_response", "response": response})
 	if _, err := p.stdin.Write(append(msg, '\n')); err != nil {
 		debugLog("Writing control response failed: %v", err)
+		return err
 	}
+	return nil
 }
