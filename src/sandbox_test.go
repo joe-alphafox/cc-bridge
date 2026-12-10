@@ -143,6 +143,21 @@ func TestReadChildPID(t *testing.T) {
 	}
 }
 
+func TestSandboxModeDefault(t *testing.T) {
+	for _, c := range []struct{ flag, env, goos, want string }{
+		{"", "", "linux", "bwrap"},
+		{"", "", "darwin", "off"},
+		{"", "", "windows", "off"},
+		{"", "off", "linux", "off"},
+		{"off", "bwrap", "linux", "off"},
+		{"", "bwrap", "darwin", "bwrap"}, // explicit: fails at startup with a clear error
+	} {
+		if got := sandboxMode(c.flag, c.env, c.goos); got != c.want {
+			t.Errorf("sandboxMode(%q, %q, %q) = %q, want %q", c.flag, c.env, c.goos, got, c.want)
+		}
+	}
+}
+
 func TestConfigCLIWorkDir(t *testing.T) {
 	if got := (Config{WorkDir: "/tmp/w"}).cliWorkDir(); got != "/tmp/w" {
 		t.Errorf("no sandbox: %q", got)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+### Sandbox on by default
+- On Linux the CLI sandbox is now on by default (`CC_BRIDGE_SANDBOX` defaults to `bwrap`; other systems default to `off`). Without a working bubblewrap the bridge does not start; install it (`install.sh` does) or set `CC_BRIDGE_SANDBOX=off`.
+- New `--check`: checks that the Claude CLI runs (in the sandbox, if enabled), prints the result and exits.
+
+### One-line installer
+- `install.sh` (Linux) installs or upgrades everything: system packages (bubblewrap, git, curl, tar, ca-certificates), a Go toolchain if needed (checksum verified), the Claude Code CLI and its login, the build (checked with `--check` before anything is replaced; the previous binary is kept as `ccbridge.prev`), the env file with a random API key, the systemd user service with start at boot, and a health check. `curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash`
+
 ## 0.7.0
 
 ### Sandbox

@@ -129,6 +129,23 @@ echo "Hello" | claude -p --model haiku --output-format json
 
 ## Installation
 
+### Linux: one-line install (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/joe-alphafox/cc-bridge/main/install.sh | bash
+```
+
+The installer sets up everything as a systemd user service, with the CLI sandbox on:
+
+1. installs missing system packages (`bubblewrap`, `git`, `curl`, `tar`, `ca-certificates`; asks for `sudo`) and checks that bubblewrap can create its sandbox
+2. clones this repository to `~/.local/share/cc-bridge/src` (or builds the checkout it is run from: `./install.sh`)
+3. downloads the Go version from `go.mod` to `~/.local/share/cc-bridge/go` if none is installed (checksum verified)
+4. builds CC-Bridge and checks that the new binary runs the Claude CLI in the sandbox before replacing anything
+5. installs the Claude Code CLI with the official installer if missing, and starts `claude auth login` when it is logged out
+6. installs `~/.local/bin/ccbridge` (the previous one is kept as `ccbridge.prev`), creates `~/.config/cc-bridge/env` with a random API key, installs the service unit, enables start at boot (`loginctl enable-linger`), restarts the service and waits for `/health`
+
+Run it again to upgrade. Options: `--host 0.0.0.0` and `--port N` (written to the env file), `--ref BRANCH`, `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`.
+
 ### Option 1: macOS Menu Bar App (Recommended for macOS)
 
 Download the latest DMG from [Releases](https://github.com/ranaroussi/cc-bridge/releases):
@@ -270,6 +287,8 @@ Anthropic API
 | `--api-key` | none | Require this key in `x-api-key` or `Authorization: Bearer` |
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
 | `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
+| `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
+| `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
 
@@ -291,7 +310,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL` |
 | `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
-| `--sandbox` / `CC_BRIDGE_SANDBOX` | `off` | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap)): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work |
+| `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`) |
