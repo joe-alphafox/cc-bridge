@@ -21,6 +21,7 @@ func main() {
 	apiKeyFlag := flag.String("api-key", "", "Require this key in x-api-key or Authorization: Bearer (env CC_BRIDGE_API_KEY)")
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
+	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: off or bwrap (Linux, bubblewrap) (default: off, env CC_BRIDGE_SANDBOX)")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -56,8 +57,28 @@ func main() {
 	}
 	defer removeInstance(instanceDir)
 
+	cliPath := getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
+	var sb *sandbox
+	switch mode := firstNonEmpty(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), "off"); mode {
+	case "off":
+	case "bwrap":
+		if sb, err = newSandbox(instanceDir, sessionDir); err == nil {
+			var version string
+			if version, err = sb.probe(cliPath); err == nil {
+				log.Printf("Sandbox: bwrap (CLI %s, working directory %s)", version, sandboxWorkDir)
+			}
+		}
+		if err != nil {
+			removeInstance(instanceDir)
+			log.Fatalf("Sandbox bwrap unavailable: %v", err)
+		}
+	default:
+		removeInstance(instanceDir)
+		log.Fatalf("Unknown sandbox mode %q (use off or bwrap)", mode)
+	}
+
 	srv := newServer(Config{
-		CLIPath:        getEnvOrDefault("CLAUDE_CLI_PATH", "claude"),
+		CLIPath:        cliPath,
 		CLITimeout:     getEnvDuration("CLAUDE_CLI_TIMEOUT", 0),
 		WorkDir:        workDir,
 		MaxConcurrency: maxConc,
@@ -70,6 +91,7 @@ func main() {
 		EnvKeep:        strings.Split(os.Getenv("CC_BRIDGE_CLI_ENV_KEEP"), ","),
 		CacheTTL:       cacheTTL(getEnvOrDefault("CC_BRIDGE_CACHE_TTL", "1h")),
 		Trace:          os.Getenv("CC_BRIDGE_TRACE") == "true",
+		Sandbox:        sb,
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())

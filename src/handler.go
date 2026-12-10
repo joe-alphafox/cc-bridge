@@ -186,7 +186,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	path, err := writeSessionFile(s.cfg.SessionDir, s.cfg.WorkDir, primary, msgs)
+	path, err := writeSessionFile(s.cfg.SessionDir, s.cfg.cliWorkDir(), primary, msgs)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 		return

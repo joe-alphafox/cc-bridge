@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -32,6 +33,15 @@ type Config struct {
 	EnvKeep        []string      // extra variable names passed to the CLI despite cliBaseEnv
 	CacheTTL       string        // prompt cache lifetime for the CLI: "1h", "5m" or "auto" (the CLI decides)
 	Trace          bool          // log each request's structure (hashes only)
+	Sandbox        *sandbox      // run the CLI in a bubblewrap sandbox (nil: off)
+}
+
+// cliWorkDir is the CLI's working directory as the CLI sees it.
+func (c Config) cliWorkDir() string {
+	if c.Sandbox != nil {
+		return sandboxWorkDir
+	}
+	return c.WorkDir
 }
 
 // runSpec describes one CLI invocation.
@@ -348,13 +358,36 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 		ctx, cancel = context.WithCancel(ctx)
 	}
 
-	cmd := exec.CommandContext(ctx, cfg.CLIPath, args...)
+	name, argv := cfg.CLIPath, args
+	var statusR, statusW *os.File
+	if cfg.Sandbox != nil {
+		var err error
+		if name, argv, err = cfg.Sandbox.command(cfg.CLIPath, args, true); err != nil {
+			cancel()
+			return nil, newAPIError(500, "api_error", fmt.Sprintf("failed to start Claude CLI (%s): %v", cfg.CLIPath, err))
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, name, argv...)
 	cmd.Dir = cfg.WorkDir
 	cmd.Env = append(cliBaseEnv(os.Environ(), cfg.EnvKeep), extraEnv...)
 	if cfg.CacheTTL != "" && cfg.CacheTTL != "auto" {
 		cmd.Env = append(cmd.Env, "CLAUDE_CODE_PROMPT_CACHE_TTL="+cfg.CacheTTL)
 	}
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	// In the sandbox, SIGTERM goes to the CLI itself (bwrap reports its PID),
+	// not to bwrap, whose death would kill the CLI at once.
+	var childPID atomic.Int64
+	cmd.Cancel = func() error {
+		switch pid := childPID.Load(); {
+		case pid > 0:
+			if proc, err := os.FindProcess(int(pid)); err == nil {
+				return proc.Signal(syscall.SIGTERM)
+			}
+		case pid < 0: // the CLI already exited; bwrap is about to
+			return nil
+		}
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
 	cmd.WaitDelay = 5 * time.Second
 
 	stderr := &tailBuffer{max: 8 * 1024}
@@ -370,8 +403,25 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 		return nil, err
 	}
 
+	if cfg.Sandbox != nil {
+		if statusR, statusW, err = os.Pipe(); err != nil {
+			cancel()
+			return nil, newAPIError(500, "api_error", "creating sandbox status pipe: "+err.Error())
+		}
+		cmd.ExtraFiles = []*os.File{statusW} // fd 3: --json-status-fd
+	}
+
 	debugLog("Executing CLI: %s %s", cfg.CLIPath, redactArgs(args))
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if statusW != nil {
+		statusW.Close()
+		if err == nil {
+			go readChildPID(statusR, &childPID)
+		} else {
+			statusR.Close()
+		}
+	}
+	if err != nil {
 		cancel()
 		return nil, newAPIError(500, "api_error", fmt.Sprintf("failed to start Claude CLI (%s): %v", cfg.CLIPath, err))
 	}
