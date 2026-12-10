@@ -1,4 +1,4 @@
-# systemd user service for CC-Bridge. Installed by `make install-service`:
+# systemd user service for CC-Bridge. Installed by install.sh (or `make install-service`):
 #   binary   ~/.local/bin/ccbridge
 #   settings ~/.config/cc-bridge/env (CC_BRIDGE_HOST, CC_BRIDGE_PORT, CC_BRIDGE_API_KEY, ...)
 # To start it at boot without logging in: loginctl enable-linger $USER

@@ -232,11 +232,35 @@ func webSearchResultText(b map[string]interface{}) string {
 // scratchpad, platform) right after it; the note keeps the model on the
 // client's environment. Being in the last message, it does not affect the
 // cached prefix of later requests.
-func hostNote(workDir string) map[string]interface{} {
-	return map[string]interface{}{"type": "text", "text": "<system-reminder>Relay note: this request comes through an API bridge. " +
+//
+// When the message carries tool results, the CLI (resuming the session with
+// CLAUDE_CODE_RESUME_INTERRUPTED_TURN) also adds "Continue from where you
+// left off." after it on every request, which Claude Code otherwise uses when
+// a session was interrupted, restarted or moved. Taken at face value, agents
+// announce a resume and re-check their state after every tool call; the
+// note says what that line is.
+func hostNote(workDir string, afterToolResult bool) map[string]interface{} {
+	text := "<system-reminder>Relay note: this request comes through an API bridge. " +
 		"The environment details the bridge adds (working directory " + workDir + ", scratchpad directory, platform, " +
 		"OS version) and any account email describe the bridge host, not the user's machine. Do not use or mention them; " +
-		"use the environment given by the client's own instructions.</system-reminder>"}
+		"use the environment given by the client's own instructions."
+	if afterToolResult {
+		text += " The bridge also adds \"Continue from where you left off.\" after every tool result. It does not mean that " +
+			"the conversation was interrupted, restarted or moved: the tool results above are the fresh output of your last " +
+			"tool calls and nothing happened in between. Go on with the next step exactly as you would without that line: " +
+			"do not say that you are resuming or continuing, do not re-check state and do not repeat earlier summaries because of it."
+	}
+	return map[string]interface{}{"type": "text", "text": text + "</system-reminder>"}
+}
+
+// hasToolResult reports whether content contains a tool_result block.
+func hasToolResult(content []map[string]interface{}) bool {
+	for _, b := range content {
+		if b["type"] == "tool_result" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeSessionFile writes msgs as a session file in dir and returns its path.
@@ -253,7 +277,7 @@ func writeSessionFile(dir, cwd, model string, msgs []sessionMessage) (string, er
 	var parent interface{}
 	for i, m := range msgs {
 		if i == len(msgs)-1 && m.role == "user" {
-			m.content = append(append([]map[string]interface{}{}, m.content...), hostNote(cwd))
+			m.content = append(append([]map[string]interface{}{}, m.content...), hostNote(cwd, hasToolResult(m.content)))
 		}
 		id := newUUID()
 		entry := map[string]interface{}{

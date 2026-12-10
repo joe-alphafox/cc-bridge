@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,7 +23,8 @@ func main() {
 	apiKeyFlag := flag.String("api-key", "", "Require this key in x-api-key or Authorization: Bearer (env CC_BRIDGE_API_KEY)")
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
-	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: off or bwrap (Linux, bubblewrap) (default: off, env CC_BRIDGE_SANDBOX)")
+	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: bwrap (bubblewrap, Linux) or off (default: bwrap on Linux, off elsewhere; env CC_BRIDGE_SANDBOX)")
+	checkFlag := flag.Bool("check", false, "Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -59,8 +62,16 @@ func main() {
 
 	cliPath := getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
 	var sb *sandbox
-	switch mode := firstNonEmpty(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), "off"); mode {
+	switch mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS); mode {
 	case "off":
+		if *checkFlag {
+			out, cerr := exec.Command(cliPath, "--version").CombinedOutput()
+			if cerr != nil {
+				removeInstance(instanceDir)
+				log.Fatalf("Claude CLI (%s) does not run: %v: %s", cliPath, cerr, strings.TrimSpace(string(out)))
+			}
+			log.Printf("Sandbox: off (CLI %s)", strings.TrimSpace(string(out)))
+		}
 	case "bwrap":
 		if sb, err = newSandbox(instanceDir, sessionDir); err == nil {
 			var version string
@@ -70,11 +81,16 @@ func main() {
 		}
 		if err != nil {
 			removeInstance(instanceDir)
-			log.Fatalf("Sandbox bwrap unavailable: %v", err)
+			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", err)
 		}
 	default:
 		removeInstance(instanceDir)
-		log.Fatalf("Unknown sandbox mode %q (use off or bwrap)", mode)
+		log.Fatalf("Unknown sandbox mode %q (use bwrap or off)", mode)
+	}
+	if *checkFlag {
+		removeInstance(instanceDir)
+		fmt.Println("OK")
+		os.Exit(0)
 	}
 
 	srv := newServer(Config{
@@ -135,6 +151,18 @@ func main() {
 
 	<-done
 	log.Println("Server stopped")
+}
+
+// sandboxMode is the sandbox to use: the flag, else the environment, else
+// bwrap on Linux and off elsewhere.
+func sandboxMode(flagVal, envVal, goos string) string {
+	if v := firstNonEmpty(flagVal, envVal); v != "" {
+		return v
+	}
+	if goos == "linux" {
+		return "bwrap"
+	}
+	return "off"
 }
 
 // cacheTTL validates CC_BRIDGE_CACHE_TTL.
