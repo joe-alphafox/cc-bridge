@@ -149,6 +149,7 @@ The installer sets up everything as a systemd user service, with the CLI sandbox
 7. Cloudflare Tunnel, as a second user service (`cc-bridge-tunnel`), installing `cloudflared` if needed:
    - `--tunnel quick` (the default): an anonymous `trycloudflare.com` URL, no Cloudflare account needed. Cloudflare documents quick tunnels as for testing: **Server-Sent Events are not supported, so streaming requests (Claude Code, most agents) may break**, no uptime guarantee, at most 200 in-flight requests, and a new URL whenever the tunnel restarts (`cc-bridge-url` prints the current one; running the installer again keeps a running quick tunnel). Cloudflare also rate-limits new quick tunnels (HTTP 429); the service then retries every minute.
    - `--tunnel bridge.example.com`: a named tunnel with a fixed URL on a domain in your Cloudflare account, with streaming. The first run opens the cloudflared authorization (a link to open in any browser; pick the domain). The tunnel (`--tunnel-name`, default `cc-bridge`) and the DNS record are created, or reused when they exist; an existing DNS record of another kind is never overwritten.
+   - `--tunnel bridge.example.com --tunnel-token-file FILE`: a tunnel that already exists in Cloudflare (created in the dashboard, or by `deploy/deploy-fleet.py` below), run with its token: no Cloudflare login on this machine, and the machine can only run that tunnel. Its route (hostname to `http://localhost:8321`) is set in Cloudflare.
    - `--tunnel none`: no tunnel (removes one this script set up).
 
    Without `--tunnel`, the previous choice (`CC_BRIDGE_TUNNEL` in the env file) or an existing tunnel service is kept; otherwise it is `quick`.
@@ -156,6 +157,40 @@ The installer sets up everything as a systemd user service, with the CLI sandbox
    With a tunnel the bridge is public: the API key is always required (one is added if missing). Consider [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) in front of it as well.
 
 Run it again to upgrade. Other options: `--host ADDR` and `--port N` (written to the env file), `--ref BRANCH`, `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`.
+
+### Linux: many machines, one subdomain each
+
+`deploy/deploy-fleet.py` installs CC-Bridge on several machines over ssh and gives each its own tunnel and fixed URL: `t1.example.com`, `t2.example.com`, ... It runs from any machine with Python 3 and ssh (your laptop, or one of the servers).
+
+1. Create a Cloudflare API token (dashboard: My Profile → API Tokens → Create Token → Custom token) with:
+   - **Account** · Cloudflare Tunnel · Edit
+   - **Zone** · DNS · Edit
+   - **Zone** · Zone · Read
+
+   Limit the zone permissions to your domain. Save the token on the machine that runs the script:
+   ```bash
+   install -m 600 /dev/null ~/.config/cc-bridge/cf-api-token && nano ~/.config/cc-bridge/cf-api-token
+   ```
+2. List the machines, one per line: the name (which becomes the subdomain) and the ssh target. ssh must log in without a password (key or agent). The installer needs `sudo` without a password for missing packages; with `--skip-packages` it only checks that bubblewrap, git, curl and tar are installed. The Claude CLI must already be logged in on each machine.
+   ```
+   # hosts.txt
+   t1  ubuntu@10.0.0.11
+   t2  gpu-box-2        # an alias from ~/.ssh/config works too
+   ```
+3. Run it, first as a dry run:
+   ```bash
+   deploy/deploy-fleet.py --domain example.com --hosts hosts.txt --dry-run
+   deploy/deploy-fleet.py --domain example.com --hosts hosts.txt
+   ```
+
+For each machine it:
+- creates (or reuses) the tunnel `cc-bridge-t1`, its route `t1.example.com → http://localhost:8321` and the DNS record;
+- copies that tunnel's token to the machine and runs `install.sh --tunnel t1.example.com --tunnel-token-file …` there;
+- checks `https://t1.example.com/health`, and that requests without the API key get 401.
+
+Machines run in parallel (`--jobs`, default 5). URLs and API keys are written to `fleet-out/results.tsv` and logs to `fleet-out/NAME.log`; only you can read them.
+
+Run it again to upgrade all machines (or `--only t3,t7`). `--verify-only` repeats the checks, and `--remove --only t9` stops t9's tunnel and deletes its DNS record and tunnel; add `--dry-run` to see either first. An existing DNS record that is not the machine's tunnel is never changed. The Cloudflare API token never leaves the machine running the script; each machine only holds its own tunnel's token. See `deploy/deploy-fleet.py --help` for all options.
 
 ### Option 1: macOS Menu Bar App (Recommended for macOS)
 
@@ -350,6 +385,7 @@ cc-bridge/
 │   ├── testdata/          # Fake CLI + captured CLI output for unit tests
 │   └── *_test.go          # Tests
 ├── deploy/cc-bridge.service  # systemd user service (make install-service)
+├── deploy/deploy-fleet.py # install on many machines over ssh, one Cloudflare tunnel + subdomain each
 ├── app/macos/             # macOS menu bar app (Swift)
 │   ├── Sources/           # Swift source files
 │   ├── Package.swift      # Swift package manifest
