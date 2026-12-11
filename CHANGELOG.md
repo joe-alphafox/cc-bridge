@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1
+
+- `/usage` also passes on `seven_day_fable`, the weekly window of the Fable models (as Cindy reads it), when the CLI reports one. The current CLI reports per-model weekly windows in `model_scoped`, which was already passed on.
+
 ## 0.10.0
 
 ### Deploy to many machines, one subdomain each
