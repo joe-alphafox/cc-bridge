@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -63,15 +66,16 @@ func TestBuildCLIArgs(t *testing.T) {
 		Schema: map[string]interface{}{"type": "object"}})
 	joined := strings.Join(args, "\x00")
 	for _, pair := range [][2]string{
-		{"--model", "opus"}, {"--system-prompt", "sys"}, {"--tools", ""}, {"--setting-sources", ""},
-		{"--effort", "high"}, {"--json-schema", `{"type":"object"}`}, {"--input-format", "stream-json"},
+		{"--model", "opus"}, {"--tools", ""}, {"--setting-sources", ""}, {"--await-initialize", "--name"},
+		{"--name", sessionName}, {"--effort", "high"}, {"--input-format", "stream-json"},
 		{"--output-format", "stream-json"}, {"--permission-mode", "dontAsk"},
 	} {
 		if !strings.Contains(joined, pair[0]+"\x00"+pair[1]) {
 			t.Errorf("missing %s %q in %q", pair[0], pair[1], args)
 		}
 	}
-	for _, bad := range []string{"--dangerously-skip-permissions", "--append-system-prompt", "--add-dir"} {
+	// The system prompt and the schema go in the initialize request.
+	for _, bad := range []string{"--dangerously-skip-permissions", "--append-system-prompt", "--add-dir", "--system-prompt", "--json-schema", "sys", "object"} {
 		if strings.Contains(joined, bad) {
 			t.Errorf("unexpected %s", bad)
 		}
@@ -330,5 +334,64 @@ func TestWithRelayNotice_StartsWithMarker(t *testing.T) {
 	b := withRelayNotice("x-anthropic-billing-header: cc_version=2.1.339.e3f; cc_prompt_index=2; cch=22222;\n\nYou are Claude Code.")
 	if a != b || !strings.HasPrefix(a, relayMarker+"\n\nYou are Claude Code.") {
 		t.Errorf("attribution line not normalized:\n%q\n%q", a, b)
+	}
+}
+
+// A system prompt far over Linux's 128 KiB limit for a single argument
+// ("argument list too long") reaches the CLI whole, in the initialize request.
+func TestMessages_LargeSystemPrompt(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	system := strings.Repeat("Follow the house style for every reply. ", 5000) + "END-OF-SYSTEM"
+	body, _ := json.Marshal(map[string]interface{}{
+		"model": "claude-haiku-5-5", "max_tokens": 100, "system": system,
+		"messages": []map[string]interface{}{{"role": "user", "content": "Say hi"}},
+	})
+	msg := decodeMessage(t, f.post(string(body)))
+	if len(msg.Content) != 1 || msg.Content[0].Text != "Hello there, friend!" {
+		t.Fatalf("content = %+v", msg.Content)
+	}
+	if got := f.system(); got != withRelayNotice(system) {
+		t.Errorf("CLI got a different system prompt (%d bytes, want %d)", len(got), len(withRelayNotice(system)))
+	}
+	if args := f.calls()[0]; strings.Contains(args, "END-OF-SYSTEM") || len(args) > 4096 {
+		t.Errorf("the system prompt must not be an argument (%d bytes of arguments)", len(args))
+	}
+}
+
+// A CLI that rejects the initialize request fails the request with its reason.
+func TestMessages_InitializeRejected(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	t.Setenv("FAKE_CLI_INIT_ERROR", "bad systemPrompt")
+	resp := f.post(`{"model":"haiku","messages":[{"role":"user","content":"hi"}]}`)
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(data), "initialize request: bad systemPrompt") {
+		t.Errorf("status %d: %s", resp.StatusCode, data)
+	}
+}
+
+func TestInitRequest(t *testing.T) {
+	line, err := initRequest(runSpec{System: "Be <brief> & kind", Schema: map[string]interface{}{"type": "object"}})
+	if err != nil || !bytes.HasSuffix(line, []byte("\n")) || bytes.Count(line, []byte("\n")) != 1 {
+		t.Fatalf("line = %q, %v", line, err)
+	}
+	var msg struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype      string                 `json:"subtype"`
+			SystemPrompt []string               `json:"systemPrompt"`
+			JSONSchema   map[string]interface{} `json:"jsonSchema"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(line, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Type != "control_request" || msg.RequestID != runInitID || msg.Request.Subtype != "initialize" ||
+		len(msg.Request.SystemPrompt) != 1 || msg.Request.SystemPrompt[0] != "Be <brief> & kind" || msg.Request.JSONSchema["type"] != "object" {
+		t.Errorf("initialize request = %+v", msg)
+	}
+	line, _ = initRequest(runSpec{System: "x"})
+	if bytes.Contains(line, []byte("jsonSchema")) {
+		t.Errorf("no schema expected: %s", line)
 	}
 }

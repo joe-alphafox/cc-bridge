@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.0
+
+### Fixed
+- A system prompt over 128 KiB made every request fail with `failed to start Claude CLI (claude): fork/exec /usr/bin/bwrap: argument list too long` (a 500 error). The prompt was passed to the CLI as one command-line argument, and Linux refuses to start a process with any single argument over 128 KiB.
+
+### Changed
+- The bridge now starts the CLI the way the Agent SDK does (and so Cindy):
+  - The system prompt and the JSON schema of structured output go in the CLI's `initialize` request on stdin, not on the command line, so they can be any size. `--await-initialize` makes the CLI read that request before it does anything else.
+  - The new user message is sent on stdin. The session file passed with `--resume` now holds only the conversation before it (no session file for a first message). A last message with tool results still goes in the session file, as before: a resumed session that ends with tool calls would otherwise get placeholder "interrupted" results.
+  - Every run is named (`--name cc-bridge`), so the CLI does not ask the model for a session title in new sessions (an extra, billed request).
+- What the model receives is unchanged: compared request by request against 0.10.1 through the real CLI (first messages, history, client tools with and without parking, structured output, assistant prefill, streaming).
+- Needs a Claude CLI with `--await-initialize` (2.1.341 has it).
+
 ## 0.10.1
 
 - `/usage` also passes on `seven_day_fable`, the weekly window of the Fable models (as Cindy reads it), when the CLI reports one. The current CLI reports per-model weekly windows in `model_scoped`, which was already passed on.

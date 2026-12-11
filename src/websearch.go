@@ -55,17 +55,18 @@ func (s *server) handleWebSearch(w http.ResponseWriter, r *http.Request, req Ant
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	path, err := writeSessionFile(s.cfg.SessionDir, s.cfg.cliWorkDir(), spec.Model, msgs)
+	path, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 		return
 	}
-	defer os.Remove(path)
+	if path != "" {
+		defer os.Remove(path)
+	}
 
 	if extra := webSearchInstructions(*webSearchTool(req.Tools)); extra != "" {
 		system = strings.TrimSpace(system + "\n\n" + extra)
 	}
-	spec.Resume = path
 	spec.System = withRelayNotice(system)
 	spec.BuiltinTools = []string{"WebSearch"}
 

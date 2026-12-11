@@ -431,13 +431,13 @@ make test-integration
 | Non-streaming | ✅ | Full support |
 | Streaming (SSE) | ✅ | All events: message_start, content_block_*, message_delta, message_stop |
 | Streaming latency | ✅ | Real token-by-token streaming (`--include-partial-messages`) |
-| System prompts | ✅ | Replaces Claude Code's own prompt (`--system-prompt`); string or text-block array |
+| System prompts | ✅ | Replaces Claude Code's own prompt (sent in the CLI's initialize request, any size); string or text-block array |
 | Vision (images) | ✅ | Base64 and URL, sent to the CLI as native image blocks |
 | Documents (PDF) | ✅ | Base64 and URL, sent as native document blocks |
 | Tool use | ✅ | Full cycle: definitions → tool_use → tool_result (native tool calls, never executed on the bridge) |
 | Tool choice | ✅ | `auto`, `none`; `any` / `tool` via emulation with JSON schema enforcement |
 | Web search (`web_search_*`) | ✅ | Run by the CLI's WebSearch; returns `server_tool_use` + `web_search_tool_result` + text |
-| Structured output | ✅ | `output_config.format` / `output_format` via `--json-schema` |
+| Structured output | ✅ | `output_config.format` / `output_format` via the CLI's JSON schema support |
 | Extended thinking | ✅ | Real thinking blocks (text is omitted by the CLI); effort via `--effort` |
 | `max_tokens` | ✅ | Enforced, returns `stop_reason: "max_tokens"` |
 | All models | ✅ | Exact model IDs passed through, alias fallback for retired IDs |
@@ -481,10 +481,10 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 | Flag | Purpose |
 |------|---------|
-| `--resume <session file>` | The conversation is a temporary Claude Code session: native multi-turn history, prompt cache reuse across turns |
-| `--input-format stream-json` | Control messages (and, in legacy mode, the request) on stdin |
+| `--resume <session file>` | The conversation so far is a temporary Claude Code session: native multi-turn history, prompt cache reuse across turns |
+| `--input-format stream-json --await-initialize` | Like the Agent SDK: an initialize request (your system prompt and JSON schema) and then your new message on stdin, followed by control messages |
 | `--output-format stream-json --include-partial-messages` | Raw API stream events, relayed as they arrive |
-| `--system-prompt` | Your system prompt replaces Claude Code's own |
+| `--name cc-bridge` | No extra model request to name the session |
 | `--tools ""` + `--mcp-config` (SDK server) | No built-in tools; your tools are served by the bridge itself and never run on the bridge machine |
 | `--setting-sources "" --strict-mcp-config --disable-slash-commands` (+ `--safe-mode` without tools) | Your CLAUDE.md, hooks, plugins, skills and MCP servers stay out of requests |
 | `--permission-mode dontAsk`, or `--permission-prompt-tool stdio` with tools | Nothing is ever allowed to run; tool calls go back to the client |
@@ -507,7 +507,7 @@ Nothing's perfect (except maybe Claude). Here's the fine print:
 
 ## Structured Output
 
-CC-Bridge supports structured output via the CLI's `--json-schema` flag:
+CC-Bridge supports structured output through the CLI's JSON schema support (the same as its `--json-schema` flag):
 
 ```python
 message = client.messages.create(

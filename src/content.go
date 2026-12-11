@@ -173,8 +173,8 @@ func addContentBlock(b *contentBuilder, block map[string]interface{}) error {
 	return nil
 }
 
-// relayNotice is appended to every system prompt. Even with --system-prompt
-// the CLI adds details about the machine it runs on (working directory,
+// relayNotice is appended to every system prompt. Even with a replaced system
+// prompt the CLI adds details about the machine it runs on (working directory,
 // platform, shell) and the logged-in account (email) to the request. They
 // describe the bridge host, not the client: a coding agent would otherwise
 // operate on the bridge's paths, or comment on the account details.
@@ -224,6 +224,7 @@ func buildStdinMessage(content []map[string]interface{}) ([]byte, error) {
 			"role":    "user",
 			"content": content,
 		},
+		"parent_tool_use_id": nil,
 	})
 	if err != nil {
 		return nil, err

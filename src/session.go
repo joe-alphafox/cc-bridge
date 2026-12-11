@@ -11,13 +11,13 @@ import (
 	"time"
 )
 
-// Native mode: the conversation is written as a Claude Code session file and
-// the CLI is started with --resume <file>. With
-// CLAUDE_CODE_RESUME_INTERRUPTED_TURN the CLI answers the file's last user
-// message right away, so no prompt is sent on stdin. The model sees the real
-// message structure (tool_use / tool_result blocks included), and the API's
-// prompt cache matches earlier turns, because every request repeats the same
-// message prefix.
+// Native mode: the conversation so far is written as a Claude Code session
+// file and the CLI is started with --resume <file>; the new user message is
+// sent on stdin, the way the Agent SDK sends a message to a resumed session.
+// A user message with tool results stays in the file instead (see
+// runSpec.Continue). The model sees the real message structure (tool_use /
+// tool_result blocks included), and the API's prompt cache matches earlier
+// turns, because every request repeats the same message prefix.
 
 // newUUID returns a random version 4 UUID.
 func newUUID() string {
@@ -227,16 +227,47 @@ func webSearchResultText(b map[string]interface{}) string {
 	return "Web search results:\n" + strings.Join(lines, "\n")
 }
 
+// prepareSession sets spec up to answer msgs: the history goes to a session
+// file in dir and the last user message to stdin, or, when that message
+// carries tool results, the whole conversation goes to the file (Continue).
+// It returns the session file to remove after the run ("" for none).
+func prepareSession(spec *runSpec, dir, cwd string, msgs []sessionMessage) (string, error) {
+	last := msgs[len(msgs)-1]
+	if hasToolResult(last.content) {
+		path, err := writeSessionFile(dir, cwd, spec.Model, msgs)
+		if err != nil {
+			return "", err
+		}
+		spec.Resume, spec.Continue = path, true
+		return path, nil
+	}
+	stdin, err := buildStdinMessage(append(append([]map[string]interface{}{}, last.content...), hostNote(cwd, false)))
+	if err != nil {
+		return "", err
+	}
+	spec.Stdin = stdin
+	if len(msgs) == 1 {
+		return "", nil
+	}
+	path, err := writeSessionFile(dir, cwd, spec.Model, msgs[:len(msgs)-1])
+	if err != nil {
+		return "", err
+	}
+	spec.Resume = path
+	return path, nil
+}
+
 // hostNote is added to the end of the final user message. The CLI appends
 // an environment section describing the bridge host (working directory,
 // scratchpad, platform) right after it; the note keeps the model on the
 // client's environment. Being in the last message, it does not affect the
 // cached prefix of later requests.
 //
-// When the message carries tool results, the CLI (resuming the session with
-// CLAUDE_CODE_RESUME_INTERRUPTED_TURN) also adds "Continue from where you
-// left off." after it on every request, which Claude Code otherwise uses when
-// a session was interrupted, restarted or moved. Taken at face value, agents
+// When the message carries tool results, the CLI (answering the session
+// file's last message with CLAUDE_CODE_RESUME_INTERRUPTED_TURN) also adds
+// "Continue from where you left off." after it on every request, which
+// Claude Code otherwise uses when a session was interrupted, restarted or
+// moved. Taken at face value, agents
 // announce a resume and re-check their state after every tool call; the
 // note says what that line is.
 func hostNote(workDir string, afterToolResult bool) map[string]interface{} {
@@ -264,6 +295,7 @@ func hasToolResult(content []map[string]interface{}) bool {
 }
 
 // writeSessionFile writes msgs as a session file in dir and returns its path.
+// A final user message gets the host note.
 func writeSessionFile(dir, cwd, model string, msgs []sessionMessage) (string, error) {
 	sessionID := newUUID()
 	path := filepath.Join(dir, sessionID+".jsonl")

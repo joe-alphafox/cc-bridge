@@ -215,14 +215,14 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	path, err := writeSessionFile(s.cfg.SessionDir, s.cfg.cliWorkDir(), primary, msgs)
+	path, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 		return
 	}
-	defer os.Remove(path)
-
-	spec.Resume = path
+	if path != "" {
+		defer os.Remove(path)
+	}
 	s.respond(w, r, req, spec, fallback, opts, false, park)
 }
 
@@ -257,6 +257,7 @@ func (s *server) handleLegacy(w http.ResponseWriter, r *http.Request, req Anthro
 	spec.System = withRelayNotice(system)
 	spec.Schema = schema
 	spec.Stdin = stdin
+	spec.legacy = true
 	opts.schemaMode = schema != nil
 	s.respond(w, r, req, spec, fallback, opts, toolsMode, nil)
 }
@@ -268,7 +269,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 	ctx := r.Context()
 	rec := newRequestRecord(r, req)
 	rec.mode = "native"
-	if spec.Resume == "" {
+	if spec.legacy {
 		rec.mode = "legacy"
 	}
 	var err error
