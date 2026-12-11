@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,4 +348,23 @@ func mustAbs(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return a
+}
+
+func TestClientMCPTools_DropsRepeatedNames(t *testing.T) {
+	schema := map[string]interface{}{"type": "object"}
+	got := clientMCPTools([]Tool{
+		{Name: "Read", Description: "first", InputSchema: schema},
+		{Name: "Read", Description: "second", InputSchema: schema},
+		{Name: "ToolSearch_", InputSchema: schema},
+		{Name: "ToolSearch", InputSchema: schema}, // offered as ToolSearch_
+	})
+	if len(got) != 2 || got[0].Name != "Read" || got[0].Description != "first" || got[1].Name != "ToolSearch_" {
+		t.Errorf("tools = %+v", got)
+	}
+}
+
+func TestRepeatedNames(t *testing.T) {
+	if got := fmt.Sprint(repeatedNames([]string{"Task", "Read", "Task", "Bash", "Task", "Read"})); got != "[Task Read]" {
+		t.Errorf("repeatedNames = %s", got)
+	}
 }
