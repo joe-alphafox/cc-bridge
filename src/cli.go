@@ -47,26 +47,50 @@ func (c Config) cliWorkDir() string {
 }
 
 // runSpec describes one CLI invocation.
+//
+// Like the Agent SDK (and Cindy), the bridge gives the CLI its system prompt
+// and JSON schema in the initialize control request on stdin, not as
+// arguments: Linux refuses to start a process with any single argument over
+// 128 KiB (MAX_ARG_STRLEN), and client system prompts can be larger. The
+// conversation's history is a session file passed with --resume, and its
+// last user message is sent on stdin after the initialize request.
 type runSpec struct {
 	Model     string
 	Effort    string
 	System    string
-	Schema    map[string]interface{} // --json-schema, nil for none
+	Schema    map[string]interface{} // structured output schema, nil for none
 	MaxTokens int
-	Stdin     []byte // initial stdin (legacy single-turn mode)
+	// Stdin is the user message (a stream-json line) sent after the
+	// initialize request. Empty when Continue is set.
+	Stdin []byte
 
-	// Resume is a session file holding the conversation (native mode). The
-	// CLI resumes it and answers its last user message.
+	// Resume is a session file holding the conversation so far, if any.
 	Resume string
+	// Continue: the session file ends with the user message to answer (tool
+	// results). Sent on stdin instead, a reply to tool calls at the end of a
+	// resumed session would come after the CLI's "interrupted" placeholder
+	// results, so the CLI is told to answer the file's last message itself
+	// (CLAUDE_CODE_RESUME_INTERRUPTED_TURN).
+	Continue bool
 	// ClientTools are the client's tools, offered to the model through an
 	// in-process (SDK) MCP server that never executes anything.
 	ClientTools []mcpTool
 	// BuiltinTools are CLI tools the run may use (e.g. WebSearch).
 	BuiltinTools []string
+
+	legacy bool // single-turn transcript mode (for logs)
 }
 
 // clientMCPConfig declares the SDK MCP server that serves ClientTools.
 const clientMCPConfig = `{"mcpServers":{"client":{"type":"sdk","name":"client"}}}`
+
+// runInitID is the request ID of a run's initialize control request.
+const runInitID = "ccbridge_run"
+
+// sessionName names every run's session. A new session without a name gets
+// one from the model: an extra, billed API request carrying the user's
+// message.
+const sessionName = "cc-bridge"
 
 // buildCLIArgs returns the arguments for one isolated CLI run.
 func buildCLIArgs(spec runSpec) []string {
@@ -74,8 +98,10 @@ func buildCLIArgs(spec runSpec) []string {
 		"-p",
 		"--model", spec.Model,
 		"--include-partial-messages",
-		// Replace (not append to) Claude Code's own system prompt.
-		"--system-prompt", spec.System,
+		// Read the initialize request (system prompt, schema) before
+		// anything else: a resumed turn would otherwise start without it.
+		"--await-initialize",
+		"--name", sessionName,
 	}
 	if spec.Resume != "" {
 		args = append(args, "--resume", spec.Resume)
@@ -113,12 +139,21 @@ func buildCLIArgs(spec runSpec) []string {
 	if spec.Effort != "" {
 		args = append(args, "--effort", spec.Effort)
 	}
-	if spec.Schema != nil {
-		if schemaJSON, err := json.Marshal(spec.Schema); err == nil {
-			args = append(args, "--json-schema", string(schemaJSON))
-		}
-	}
 	return args
+}
+
+// initRequest is the initialize control request that starts a run. The
+// system prompt replaces (does not append to) Claude Code's own.
+func initRequest(spec runSpec) ([]byte, error) {
+	req := map[string]interface{}{"subtype": "initialize", "systemPrompt": []string{spec.System}}
+	if spec.Schema != nil {
+		req["jsonSchema"] = spec.Schema
+	}
+	line, err := json.Marshal(map[string]interface{}{"type": "control_request", "request_id": runInitID, "request": req})
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
 }
 
 // cliEnv is the extra environment for a run.
@@ -133,7 +168,7 @@ func cliEnv(spec runSpec) []string {
 	if spec.MaxTokens > 0 {
 		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(spec.MaxTokens))
 	}
-	if spec.Resume != "" {
+	if spec.Continue {
 		// Answer the session's last user message without a new prompt.
 		env = append(env, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1")
 	}
@@ -342,6 +377,7 @@ type cliProcess struct {
 	ctx     context.Context
 	waitErr error
 	once    sync.Once
+	initErr string // the CLI rejected the initialize request
 
 	// Client tool calls (park.go): permission requests waiting for a
 	// result, and the results the client sent, by tool_use ID. Only the
@@ -356,7 +392,12 @@ type cliProcess struct {
 // (a parked CLI outlives it): whoever drives it cancels it when its client
 // goes away.
 func startCLI(cfg Config, spec runSpec) (*cliProcess, error) {
-	p, err := startProcess(context.Background(), cfg, buildCLIArgs(spec), cliEnv(spec), spec.Stdin, spec.ClientTools != nil)
+	stdin, err := initRequest(spec)
+	if err != nil {
+		return nil, newAPIError(500, "api_error", "building the initialize request: "+err.Error())
+	}
+	stdin = append(stdin, spec.Stdin...)
+	p, err := startProcess(context.Background(), cfg, buildCLIArgs(spec), cliEnv(spec), stdin, spec.ClientTools != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -485,6 +526,9 @@ func (p *cliProcess) next() (cliLine, error) {
 					p.answerControl(line)
 					continue
 				}
+				if line.Type == "control_response" && p.initResponse(line) {
+					continue
+				}
 				return line, nil
 			}
 		}
@@ -495,6 +539,28 @@ func (p *cliProcess) next() (cliLine, error) {
 			return cliLine{}, err
 		}
 	}
+}
+
+// initResponse handles the reply to a run's initialize request and reports
+// whether line was that reply. A rejected request is reported when the CLI
+// exits (see exitError).
+func (p *cliProcess) initResponse(line cliLine) bool {
+	var r struct {
+		Subtype   string `json:"subtype"`
+		RequestID string `json:"request_id"`
+		Error     string `json:"error"`
+	}
+	if json.Unmarshal(line.Response, &r) != nil || r.RequestID != runInitID {
+		return false
+	}
+	if r.Subtype == "error" {
+		p.initErr = r.Error
+		if p.initErr == "" {
+			p.initErr = "rejected"
+		}
+		debugLog("CLI rejected the initialize request: %s", p.initErr)
+	}
+	return true
 }
 
 // wait waits for the process to exit (idempotent) and returns its error.
@@ -526,6 +592,9 @@ func (p *cliProcess) exitError() *apiError {
 		return newAPIError(504, "timeout_error", "Claude CLI timed out")
 	}
 	msg := strings.TrimSpace(p.stderr.String())
+	if p.initErr != "" {
+		msg = strings.TrimSpace("initialize request: " + p.initErr + "\n" + msg)
+	}
 	if msg == "" && err != nil {
 		msg = err.Error()
 	}

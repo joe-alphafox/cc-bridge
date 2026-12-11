@@ -43,7 +43,9 @@ func TestMessages_NativeToolsSession(t *testing.T) {
 	if strings.Contains(args, "--safe-mode") {
 		t.Errorf("safe mode would disable the client tool server: %s", args)
 	}
-	sys := argValue(args, "--system-prompt")
+	// The last message carries tool results: the whole conversation is the
+	// session file, whose last message the CLI answers.
+	sys := f.system()
 	if !strings.Contains(sys, "You are Claude Code.") || strings.Contains(sys, "/Users/joe/proj") || !strings.Contains(sys, relayNotice) {
 		t.Errorf("system prompt = %q", sys)
 	}
@@ -57,6 +59,9 @@ func TestMessages_NativeToolsSession(t *testing.T) {
 		}
 	}
 
+	if _, err := os.Stat(f.stdin); err == nil {
+		t.Error("the tool results are in the session file: no message on stdin expected")
+	}
 	roles, contents := f.sessionContent()
 	if strings.Join(roles, ",") != "user,assistant,user" {
 		t.Fatalf("roles = %v", roles)
@@ -208,10 +213,13 @@ func TestMessages_WebSearch(t *testing.T) {
 		t.Errorf("stop/usage = %q %+v", msg.StopReason, msg.Usage)
 	}
 	args := f.calls()[0]
-	for _, want := range []string{"--tools WebSearch", "--allowedTools WebSearch", "--resume ", "allowed_domains): go.dev"} {
+	for _, want := range []string{"--tools WebSearch", "--allowedTools WebSearch"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("args missing %q: %s", want, args)
 		}
+	}
+	if !strings.Contains(f.system(), "allowed_domains): go.dev") {
+		t.Errorf("search instructions missing from the system prompt: %q", f.system())
 	}
 
 	// Streaming replays the same blocks as SSE.

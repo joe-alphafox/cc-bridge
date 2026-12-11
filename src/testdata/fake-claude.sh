@@ -2,34 +2,56 @@
 # Fake Claude CLI for unit tests: records its arguments, environment and
 # stdin, then replays a captured stream-json fixture.
 #   FAKE_CLI_LOG       file to append one line of arguments per call
-#   FAKE_CLI_STDIN     file that receives stdin
+#   FAKE_CLI_STDIN     file that receives stdin (with --await-initialize: the
+#                      user message line after the initialize request)
+#   FAKE_CLI_INIT      file that receives the initialize request line
+#                      (--await-initialize)
+#   FAKE_CLI_INIT_ERROR  reject the initialize request with this message
 #   FAKE_CLI_ENV       file that receives CLAUDE_CODE_MAX_OUTPUT_TOKENS
 #   FAKE_CLI_FIXTURE   fixture to replay
 #   FAKE_CLI_BAD_MODEL model value that replays FAKE_CLI_BAD_FIXTURE instead
 #   FAKE_CLI_HANG      if set, keep running after the fixture (until killed)
 #   FAKE_CLI_SESSION   file that receives a copy of the --resume session file
 #   FAKE_CLI_ENVALL    file that receives the CLAUDE_*/ENABLE_* environment
-#   FAKE_CLI_MCP_OUT   with --resume: send an MCP tools/list control request
-#                      and save the bridge's reply here
+#   FAKE_CLI_MCP_OUT   with --mcp-config: send an MCP tools/list control
+#                      request and save the bridge's reply here
 #   FAKE_CLI_CONTROL_LOG  replay the fixture interactively: at each "#WAIT"
 #                      line, read one line from stdin (a control response)
 #                      and append it here; then wait to be killed
 model=""
 resume=""
+await=""
+mcp=""
 prev=""
 for a in "$@"; do
   [ "$prev" = "--model" ] && model="$a"
   [ "$prev" = "--resume" ] && resume="$a"
+  [ "$a" = "--await-initialize" ] && await=1
+  [ "$a" = "--mcp-config" ] && mcp=1
   prev="$a"
 done
 if [ -n "$FAKE_CLI_LOG" ]; then
   printf '%s' "$*" | tr '\n' ' ' >> "$FAKE_CLI_LOG"
   printf '\n' >> "$FAKE_CLI_LOG"
 fi
-if [ -n "$resume" ]; then
-  # Native mode: stdin stays open for control responses; do not wait for EOF.
-  [ -n "$FAKE_CLI_SESSION" ] && cp "$resume" "$FAKE_CLI_SESSION"
-  if [ -n "$FAKE_CLI_MCP_OUT" ]; then
+if [ -n "$await" ]; then
+  # A model run: stdin starts with the initialize request, then the user
+  # message unless the session file's last message is to be answered. Stdin
+  # may stay open for control responses: do not wait for EOF.
+  for f in "$FAKE_CLI_SESSION" "$FAKE_CLI_STDIN"; do [ -n "$f" ] && rm -f "$f"; done
+  IFS= read -r init || exit 1
+  [ -n "$FAKE_CLI_INIT" ] && printf '%s\n' "$init" > "$FAKE_CLI_INIT"
+  if [ -n "$FAKE_CLI_INIT_ERROR" ]; then
+    printf '{"type":"control_response","response":{"subtype":"error","request_id":"ccbridge_run","error":"%s"}}\n' "$FAKE_CLI_INIT_ERROR"
+    exit 1
+  fi
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"ccbridge_run","response":{"commands":[]}}}'
+  if [ "$CLAUDE_CODE_RESUME_INTERRUPTED_TURN" != 1 ]; then
+    IFS= read -r msg || exit 1
+    [ -n "$FAKE_CLI_STDIN" ] && printf '%s\n' "$msg" > "$FAKE_CLI_STDIN"
+  fi
+  [ -n "$resume" ] && [ -n "$FAKE_CLI_SESSION" ] && cp "$resume" "$FAKE_CLI_SESSION"
+  if [ -n "$mcp" ] && [ -n "$FAKE_CLI_MCP_OUT" ]; then
     echo '{"type":"control_request","request_id":"req_1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}}'
     IFS= read -r reply
     printf '%s\n' "$reply" > "$FAKE_CLI_MCP_OUT"

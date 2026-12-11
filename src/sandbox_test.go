@@ -252,7 +252,8 @@ func TestSandboxEnvironment(t *testing.T) {
 }
 
 // A native request runs through the sandbox: the session file is resumed
-// from the sandbox path and records the sandbox working directory.
+// from the sandbox path and records the sandbox working directory, which the
+// host note on the new message names.
 func TestSandboxNativeRequest(t *testing.T) {
 	s, instance := newTestSandbox(t)
 	home := filepath.Join(instance, "home")
@@ -261,13 +262,15 @@ func TestSandboxNativeRequest(t *testing.T) {
 	t.Setenv("FAKE_CLI_FIXTURE", sandboxHome+"/fixture.jsonl")
 	t.Setenv("FAKE_CLI_LOG", sandboxHome+"/args.log")
 	t.Setenv("FAKE_CLI_SESSION", sandboxHome+"/session.jsonl")
+	t.Setenv("FAKE_CLI_STDIN", sandboxHome+"/stdin.jsonl")
 	script, _ := filepath.Abs(filepath.Join("testdata", "fake-claude.sh"))
 
 	f := &fakeCLI{t: t}
 	f.server = newServer(Config{CLIPath: script, WorkDir: t.TempDir(), SessionDir: s.sessionDir, MaxConcurrency: 2, ModelMode: "passthrough", Sandbox: s})
 	f.srv = httptest.NewServer(f.server.routes())
 	t.Cleanup(f.srv.Close)
-	msg := decodeMessage(t, f.post(`{"model":"claude-haiku-5-5","max_tokens":100,"messages":[{"role":"user","content":"Say hi"}]}`))
+	msg := decodeMessage(t, f.post(`{"model":"claude-haiku-5-5","max_tokens":100,"messages":[{"role":"user","content":"Hi"},
+		{"role":"assistant","content":"Hello."},{"role":"user","content":"Say hi"}]}`))
 	if len(msg.Content) != 1 || msg.Content[0].Text != "Hello there, friend!" {
 		t.Fatalf("content = %+v", msg.Content)
 	}
@@ -292,13 +295,14 @@ func TestSandboxNativeRequest(t *testing.T) {
 		if e.Cwd != sandboxWorkDir {
 			t.Errorf("session cwd = %q", e.Cwd)
 		}
-		if strings.Contains(sc.Text(), "Relay note") && !strings.Contains(sc.Text(), "working directory "+sandboxWorkDir) {
-			t.Errorf("host note does not name the sandbox directory: %s", sc.Text())
-		}
 		n++
 	}
-	if n == 0 {
-		t.Error("empty session file")
+	if n != 2 {
+		t.Errorf("session file has %d entries, want the 2 history messages", n)
+	}
+	if stdin, _ := os.ReadFile(filepath.Join(home, "stdin.jsonl")); !strings.Contains(string(stdin), "Relay note") ||
+		!strings.Contains(string(stdin), "working directory "+sandboxWorkDir) || !strings.Contains(string(stdin), "Say hi") {
+		t.Errorf("new message / host note on stdin = %s", stdin)
 	}
 }
 

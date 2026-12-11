@@ -22,6 +22,7 @@ type fakeCLI struct {
 	envFile string
 	session string
 	envAll  string
+	init    string
 	server  *server
 }
 
@@ -40,6 +41,7 @@ func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI
 		envFile: filepath.Join(dir, "env.txt"),
 		session: filepath.Join(dir, "session.jsonl"),
 		envAll:  filepath.Join(dir, "envall.txt"),
+		init:    filepath.Join(dir, "init.json"),
 	}
 	t.Setenv("FAKE_CLI_FIXTURE", fixturePath)
 	t.Setenv("FAKE_CLI_LOG", f.logFile)
@@ -47,6 +49,7 @@ func newFakeCLI(t *testing.T, fixture string, cfgMods ...func(*Config)) *fakeCLI
 	t.Setenv("FAKE_CLI_ENV", f.envFile)
 	t.Setenv("FAKE_CLI_SESSION", f.session)
 	t.Setenv("FAKE_CLI_ENVALL", f.envAll)
+	t.Setenv("FAKE_CLI_INIT", f.init)
 
 	cfg := Config{CLIPath: script, WorkDir: t.TempDir(), SessionDir: t.TempDir(), MaxConcurrency: 2, ModelMode: "passthrough"}
 	for _, m := range cfgMods {
@@ -102,16 +105,59 @@ func (f *fakeCLI) sessionEntries() []map[string]interface{} {
 	return out
 }
 
-// sessionContent returns the role and content of each session message.
+// sessionContent returns the role and content of each message of the
+// conversation the last run was given: the session file it resumed, if any,
+// then the user message sent on stdin, if any.
 func (f *fakeCLI) sessionContent() ([]string, [][]interface{}) {
+	f.t.Helper()
 	var roles []string
 	var contents [][]interface{}
-	for _, e := range f.sessionEntries() {
-		msg := e["message"].(map[string]interface{})
+	if _, err := os.Stat(f.session); err == nil {
+		for _, e := range f.sessionEntries() {
+			msg := e["message"].(map[string]interface{})
+			roles = append(roles, msg["role"].(string))
+			contents = append(contents, msg["content"].([]interface{}))
+		}
+	}
+	if _, err := os.Stat(f.stdin); err == nil {
+		msg := f.stdinMessage()["message"].(map[string]interface{})
 		roles = append(roles, msg["role"].(string))
 		contents = append(contents, msg["content"].([]interface{}))
 	}
+	if len(roles) == 0 {
+		f.t.Fatal("the CLI was given no conversation")
+	}
 	return roles, contents
+}
+
+// initRequest returns the request of the last run's initialize control
+// request.
+func (f *fakeCLI) initRequest() map[string]interface{} {
+	f.t.Helper()
+	data, err := os.ReadFile(f.init)
+	if err != nil {
+		f.t.Fatalf("initialize request not recorded: %v", err)
+	}
+	var line struct {
+		Type      string                 `json:"type"`
+		RequestID string                 `json:"request_id"`
+		Request   map[string]interface{} `json:"request"`
+	}
+	if err := json.Unmarshal(data, &line); err != nil || line.Type != "control_request" || line.RequestID != runInitID || line.Request["subtype"] != "initialize" {
+		f.t.Fatalf("bad initialize request (%v): %s", err, data)
+	}
+	return line.Request
+}
+
+// system returns the system prompt the last run was given.
+func (f *fakeCLI) system() string {
+	f.t.Helper()
+	parts, _ := f.initRequest()["systemPrompt"].([]interface{})
+	if len(parts) != 1 {
+		f.t.Fatalf("want the system prompt as one string, got %v", f.initRequest()["systemPrompt"])
+	}
+	s, _ := parts[0].(string)
+	return s
 }
 
 // argValue returns the value following flag in a recorded CLI call.
@@ -218,7 +264,7 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	}
 
 	args := f.calls()[0]
-	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--system-prompt x-anthropic-billing-header:  Be terse.",
+	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--await-initialize",
 		"--strict-mcp-config", "--safe-mode", "--disable-slash-commands", "--permission-mode dontAsk", "--model claude-haiku-5-5"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("CLI args missing %q: %s", want, args)
@@ -232,8 +278,16 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	if env, _ := os.ReadFile(f.envFile); string(env) != "100" {
 		t.Errorf("CLAUDE_CODE_MAX_OUTPUT_TOKENS = %q, want 100", env)
 	}
-	if !strings.Contains(args, "--resume ") || !strings.Contains(argValue(args, "--system-prompt"), relayNotice) {
-		t.Errorf("native mode: want --resume and the relay notice in the system prompt: %s", args)
+	// A one-message conversation is a new session: no session file, the
+	// message on stdin.
+	if strings.Contains(args, "--resume") || strings.Contains(args, "--system-prompt") {
+		t.Errorf("native mode: want neither --resume nor --system-prompt for a first message: %s", args)
+	}
+	if sys := f.system(); sys != withRelayNotice("Be terse.") {
+		t.Errorf("system prompt = %q", sys)
+	}
+	if _, ok := f.initRequest()["jsonSchema"]; ok {
+		t.Error("no schema requested, none expected in the initialize request")
 	}
 	roles, contents := f.sessionContent()
 	if len(roles) != 1 || roles[0] != "user" || contents[0][0].(map[string]interface{})["text"] != "Say hi" {
@@ -243,10 +297,11 @@ func TestMessages_NonStreamingText(t *testing.T) {
 		t.Errorf("final user message must end with the host note: %v", contents[0])
 	}
 	env, _ := os.ReadFile(f.envAll)
-	for _, want := range []string{"CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1", "ENABLE_TOOL_SEARCH=false"} {
-		if !strings.Contains(string(env), want) {
-			t.Errorf("env missing %s: %s", want, env)
-		}
+	if !strings.Contains(string(env), "ENABLE_TOOL_SEARCH=false") {
+		t.Errorf("env missing ENABLE_TOOL_SEARCH=false: %s", env)
+	}
+	if strings.Contains(string(env), "CLAUDE_CODE_RESUME_INTERRUPTED_TURN") {
+		t.Errorf("a message sent on stdin needs no resumed turn: %s", env)
 	}
 	if strings.Contains(string(env), "CLAUDE_AGENT_SDK_MCP_NO_PREFIX") {
 		t.Errorf("no client tools, no MCP env expected: %s", env)
@@ -303,8 +358,8 @@ func TestMessages_StructuredOutput(t *testing.T) {
 	if msg.StopReason != "end_turn" {
 		t.Errorf("stop_reason = %q", msg.StopReason)
 	}
-	if !strings.Contains(f.calls()[0], "--json-schema") {
-		t.Errorf("missing --json-schema: %s", f.calls()[0])
+	if schema, _ := f.initRequest()["jsonSchema"].(map[string]interface{}); schema["type"] != "object" || strings.Contains(f.calls()[0], "--json-schema") {
+		t.Errorf("want the schema in the initialize request only: %v / %s", f.initRequest(), f.calls()[0])
 	}
 }
 
@@ -337,8 +392,8 @@ func TestMessages_ForcedToolChoice(t *testing.T) {
 		t.Errorf("tool call = %+v", msg.Content[0])
 	}
 	args := f.calls()[0]
-	if !strings.Contains(args, "--json-schema") || !strings.Contains(args, "get_weather") {
-		t.Errorf("args = %s", args)
+	if schema, _ := json.Marshal(f.initRequest()["jsonSchema"]); !strings.Contains(string(schema), "get_weather") || !strings.Contains(f.system(), "get_weather") {
+		t.Errorf("initialize request = %v", f.initRequest())
 	}
 	if strings.Contains(args, "--tools Bash") || strings.Contains(args, "Read") {
 		t.Errorf("client tools must not map to real CLI tools: %s", args)
@@ -454,12 +509,19 @@ func TestMessages_MultiTurnWithImage(t *testing.T) {
 	if img["type"] != "image" || img["cache_control"] != nil {
 		t.Errorf("image block = %v", img)
 	}
+	// The history is the session file; the new message goes on stdin.
 	entries := f.sessionEntries()
-	if entries[0]["parentUuid"] != nil || entries[1]["parentUuid"] != entries[0]["uuid"] || entries[2]["parentUuid"] != entries[1]["uuid"] {
+	if len(entries) != 2 || entries[0]["parentUuid"] != nil || entries[1]["parentUuid"] != entries[0]["uuid"] {
 		t.Errorf("session entries are not chained: %v", entries)
 	}
-	if !strings.Contains(f.calls()[0], "--system-prompt x-anthropic-billing-header:  Part one.") {
-		t.Errorf("system array not flattened: %s", f.calls()[0])
+	if !strings.Contains(f.calls()[0], "--resume ") {
+		t.Errorf("history not resumed: %s", f.calls()[0])
+	}
+	if env, _ := os.ReadFile(f.envAll); strings.Contains(string(env), "CLAUDE_CODE_RESUME_INTERRUPTED_TURN") {
+		t.Errorf("a message sent on stdin needs no resumed turn: %s", env)
+	}
+	if !strings.Contains(f.system(), "Part one.\n\nPart two.") {
+		t.Errorf("system array not flattened: %q", f.system())
 	}
 }
 
