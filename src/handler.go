@@ -178,7 +178,10 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Native mode: the conversation becomes a session file; client tools are
-	// real tools served by the bridge's in-process MCP server.
+	// real tools served by the bridge's in-process MCP server. The spec and
+	// options as they are now answer the request in legacy mode if the API
+	// refuses the native run's tool names (see respond).
+	legacySpec, legacyOpts := spec, opts
 	var tools []mcpTool
 	if toolsMode {
 		tools = clientMCPTools(req.Tools)
@@ -223,7 +226,10 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if path != "" {
 		defer os.Remove(path)
 	}
-	s.respond(w, r, req, spec, fallback, opts, false, park)
+	if s.respond(w, r, req, spec, fallback, opts, false, park) {
+		log.Printf("Tool names must be unique: answering in legacy mode; request tools (%d): %s", len(req.Tools), toolNamesForLog(req.Tools))
+		s.handleLegacy(w, r, req, messages, system, legacySpec, fallback, legacyOpts)
+	}
 }
 
 // handleLegacy answers requests the CLI cannot take as a session (assistant
@@ -265,7 +271,11 @@ func (s *server) handleLegacy(w http.ResponseWriter, r *http.Request, req Anthro
 // respond runs the CLI and writes the response. emulatedTools converts tool
 // call JSON in the reply into tool_use blocks. With park, a run that ends
 // with client tool calls is parked instead of stopped.
-func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool, park *parkTicket) {
+//
+// It returns true, having written nothing, when a native run with client
+// tools was refused for repeated tool names: the caller answers the request
+// in legacy mode, which sends the API no tool definitions.
+func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRequest, spec runSpec, fallback string, opts relayOptions, emulatedTools bool, park *parkTicket) (retryLegacy bool) {
 	ctx := r.Context()
 	rec := newRequestRecord(r, req)
 	rec.mode = "native"
@@ -277,7 +287,7 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 
 	if err = s.acquire(ctx); err != nil {
 		s.writeAcquireError(w, ctx, err)
-		return
+		return false
 	}
 	defer s.release()
 
@@ -291,17 +301,23 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 		}
 		if err = s.run(ctx, spec, fallback, opts, &meter{out: sink, rec: rec}, park); err != nil {
 			s.logRunError(ctx, err)
+			if !sse.started && canRetryInLegacy(ctx, spec, err) {
+				return true
+			}
 			sse.fail(err)
 		}
-		return
+		return false
 	}
 
 	// Everything else is collected first.
 	col := newCollector()
 	if err = s.run(ctx, spec, fallback, opts, col, park); err != nil {
 		s.logRunError(ctx, err)
+		if canRetryInLegacy(ctx, spec, err) {
+			return true
+		}
 		writeAPIError(w, asAPIError(err))
-		return
+		return false
 	}
 	resp := col.response()
 	if emulatedTools {
@@ -312,9 +328,16 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request, req AnthropicRe
 		if err = emitFullMessage(newSSESink(w), resp); err != nil {
 			s.logRunError(ctx, err)
 		}
-		return
+		return false
 	}
 	writeJSON(w, resp)
+	return false
+}
+
+// canRetryInLegacy reports whether a failed run is answered again in legacy
+// mode: a native run with client tools whose tool names the API refused.
+func canRetryInLegacy(ctx context.Context, spec runSpec, err error) bool {
+	return ctx.Err() == nil && !spec.legacy && spec.ClientTools != nil && isDuplicateToolNames(err)
 }
 
 // respondParked continues a parked run with the client's tool results. It
@@ -414,7 +437,11 @@ func (s *server) runOnce(ctx context.Context, spec runSpec, opts relayOptions, s
 	if err != nil {
 		return false, err
 	}
-	return s.drive(ctx, p, opts, sink, park)
+	emitted, err := s.drive(ctx, p, opts, sink, park)
+	if isDuplicateToolNames(err) {
+		logDuplicateToolNames(spec.ClientTools, p.initTools)
+	}
+	return emitted, err
 }
 
 // drive relays the CLI's next assistant message to sink, then stops the CLI,

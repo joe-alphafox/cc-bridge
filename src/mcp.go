@@ -2,9 +2,64 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log"
 	"strings"
 )
+
+// isDuplicateToolNames reports whether err is the API refusing a request
+// whose tool names repeat ("tools: Tool names must be unique."). The client
+// tools are unique by then (clientMCPTools), so one of the CLI's own tools
+// took a client tool's name.
+func isDuplicateToolNames(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.Status == 400 && strings.Contains(ae.Message, "Tool names must be unique")
+}
+
+// toolNamesForLog lists the request's tools for the log: name, type when
+// set, and whether loading was deferred. No descriptions or schemas.
+func toolNamesForLog(tools []Tool) string {
+	parts := make([]string, len(tools))
+	for i, t := range tools {
+		parts[i] = t.Name
+		if t.Type != "" {
+			parts[i] += "[" + t.Type + "]"
+		}
+		if t.DeferLoading {
+			parts[i] += "(deferred)"
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// repeatedNames returns the names that occur more than once, in order.
+func repeatedNames(names []string) []string {
+	count := map[string]int{}
+	var out []string
+	for _, n := range names {
+		count[n]++
+		if count[n] == 2 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// logDuplicateToolNames records what the CLI was given and what it reported
+// in its init line when the API refused repeated tool names: the init line
+// shows the CLI's own names for some tools (Agent as Task), so a repeat
+// there is a lead, not proof.
+func logDuplicateToolNames(client []mcpTool, cliTools []string) {
+	names := make([]string, len(client))
+	for i, t := range client {
+		names[i] = t.Name
+	}
+	log.Printf("Tool names must be unique: %d client tools served to the CLI: %s", len(names), strings.Join(names, ","))
+	log.Printf("Tool names must be unique: %d tools in the CLI's init line: %s; repeated there: %s",
+		len(cliTools), strings.Join(cliTools, ","), fmt.Sprint(repeatedNames(cliTools)))
+}
 
 // Client tools are offered to the model natively: the CLI is started with an
 // SDK MCP server ({"type":"sdk"}), whose JSON-RPC messages arrive as
@@ -73,13 +128,20 @@ func isServerTool(t Tool) bool {
 }
 
 // clientMCPTools converts the request's client tools into MCP tools. It
-// returns nil when there are none.
+// returns nil when there are none. A name offered twice keeps its first
+// definition: the API refuses a request whose tool names repeat.
 func clientMCPTools(tools []Tool) []mcpTool {
 	var out []mcpTool
+	seen := map[string]bool{}
 	for _, t := range describeTools(tools) {
 		if t.Name == "" || t.Name == deferredPlaceholder || isServerTool(t) {
 			continue
 		}
+		if seen[cliToolName(t.Name)] {
+			log.Printf("Client tool %q is defined twice; keeping the first definition", t.Name)
+			continue
+		}
+		seen[cliToolName(t.Name)] = true
 		schema := t.InputSchema
 		if schema == nil {
 			if t.Type != "" && t.Type != "custom" {

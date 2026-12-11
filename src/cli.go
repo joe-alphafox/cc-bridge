@@ -378,6 +378,8 @@ type cliProcess struct {
 	waitErr error
 	once    sync.Once
 	initErr string // the CLI rejected the initialize request
+	// initTools are the tool names of the CLI's init line, for diagnostics.
+	initTools []string
 
 	// Client tool calls (park.go): permission requests waiting for a
 	// result, and the results the client sent, by tool_use ID. Only the
@@ -518,6 +520,14 @@ func (p *cliProcess) next() (cliLine, error) {
 			} else {
 				if line.Type == "system" {
 					line.raw = append([]byte(nil), raw...)
+					if line.Subtype == "init" {
+						var init struct {
+							Tools []string `json:"tools"`
+						}
+						if json.Unmarshal(raw, &init) == nil {
+							p.initTools = init.Tools
+						}
+					}
 				}
 				if debugMode && line.Type != "stream_event" {
 					debugLog("CLI line: %s", truncate(string(raw), 300))

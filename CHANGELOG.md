@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.1
+
+### Fixed
+- Some Claude Code sessions failed on every request with `API Error: 400 tools: Tool names must be unique.` The API saw one tool name twice in the request the CLI built from the client's tools, while the client's own list had no repeat. A request whose native run is refused this way, before anything is sent to the client, is now answered again in legacy mode: the tools are described in the system prompt and the API gets no tool definitions. The client gets an answer instead of the 400.
+- A client tool defined twice is offered to the CLI once (the first definition).
+
+### Added
+- When the API refuses repeated tool names, the log shows the client's tools (name, type, deferred), the tools served to the CLI, and the tools in the CLI's init line with any name repeated there, so the colliding name can be found.
+
 ## 0.11.0
 
 ### Fixed

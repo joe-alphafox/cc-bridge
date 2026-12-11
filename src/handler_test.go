@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -832,5 +833,52 @@ func TestModels_AuthAndErrors(t *testing.T) {
 	req.Header.Set("x-api-key", "secret")
 	if r, _ := http.DefaultClient.Do(req); r.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST status = %d", r.StatusCode)
+	}
+}
+
+func TestMessages_DuplicateToolNamesFallsBackToLegacy(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			// One slot: the native run must give it back before the legacy run.
+			f := newFakeCLI(t, "text.jsonl", func(c *Config) { c.MaxConcurrency = 1 })
+			dup, _ := filepath.Abs("testdata/dupnames.jsonl")
+			t.Setenv("FAKE_CLI_MCP_FIXTURE", dup)
+
+			body := fmt.Sprintf(`{"model":"haiku","stream":%v,"messages":[{"role":"user","content":"Hi"}],
+				"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`, stream)
+			resp := f.post(body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			if stream {
+				events := readSSE(t, resp)
+				if names := strings.Join(eventNames(events), ","); strings.Contains(names, "error") || !strings.Contains(names, "message_stop") {
+					t.Errorf("events = %s", names)
+				}
+			} else if msg := decodeMessage(t, resp); msg.Content[0].Text != "Hello there, friend!" {
+				t.Errorf("content = %+v", msg.Content)
+			}
+			calls := f.calls()
+			if len(calls) != 2 || !strings.Contains(calls[0], "--mcp-config") || strings.Contains(calls[1], "--mcp-config") {
+				t.Fatalf("expected a native run, then a legacy run without client tools: %q", calls)
+			}
+			init, _ := os.ReadFile(f.init)
+			if !strings.Contains(string(init), "get_weather") {
+				t.Errorf("legacy run should describe the client tools in its system prompt: %s", init)
+			}
+		})
+	}
+}
+
+func TestMessages_DuplicateToolNamesInLegacyModeIsReturned(t *testing.T) {
+	// A forced tool_choice already runs in legacy mode: no second attempt.
+	f := newFakeCLI(t, "dupnames.jsonl")
+	resp := f.post(`{"model":"haiku","messages":[{"role":"user","content":"Hi"}],
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"}}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if calls := f.calls(); len(calls) != 1 {
+		t.Errorf("calls = %q", calls)
 	}
 }
