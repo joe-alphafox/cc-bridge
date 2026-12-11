@@ -26,7 +26,7 @@ const usageTTL = time.Minute
 // usageRateLimitFields are the rate_limits fields passed on by /usage: the
 // usage windows and extra-usage state, nothing that identifies the account.
 var usageRateLimitFields = []string{
-	"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps",
+	"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable", "seven_day_oauth_apps",
 	"limits", "model_scoped", "extra_usage",
 }
 

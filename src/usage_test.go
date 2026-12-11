@@ -112,6 +112,9 @@ func TestHandleUsage(t *testing.T) {
 	if out["subscription_type"] != "team" || limits["five_hour"] == nil || limits["model_scoped"] == nil {
 		t.Errorf("unexpected /usage: %v", out)
 	}
+	if fable, _ := limits["seven_day_fable"].(map[string]interface{}); fable["utilization"] != float64(17) {
+		t.Errorf("seven_day_fable not passed on: %v", limits)
+	}
 	if _, ok := limits["seven_day_opus"]; ok {
 		t.Errorf("null windows should be omitted: %v", limits)
 	}
