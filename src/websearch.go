@@ -124,9 +124,16 @@ func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec
 	var searches []ContentBlock
 	var lastText []ContentBlock
 	var cur, total Usage
+	// The stop reason and stop_details of the model's last API call: the run
+	// is reported as refused when that call was.
+	var lastStop string
+	var lastDetails interface{}
 	done := func() *AnthropicResponse {
 		resp.Content = append(append(resp.Content, searches...), lastText...)
 		resp.StopReason = "end_turn"
+		if lastStop == "refusal" {
+			resp.StopReason, resp.StopDetails = lastStop, lastDetails
+		}
 		resp.Usage = total
 		if resp.Model == "" {
 			resp.Model = spec.Model
@@ -163,6 +170,7 @@ func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec
 					mergeUsage(&cur, *ev.Usage)
 				}
 				if stop, _ := ev.Delta["stop_reason"].(string); finalStop[stop] {
+					lastStop, lastDetails = stop, ev.Delta["stop_details"]
 					total.add(cur)
 					if len(lastText) > 0 {
 						return done(), nil

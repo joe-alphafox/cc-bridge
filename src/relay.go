@@ -48,9 +48,10 @@ type relay struct {
 
 	stopReason    string
 	stopSequence  *string
-	sawStructure  bool     // a StructuredOutput call was seen in the current message
-	sawClientTool bool     // a native call to a client tool was seen
-	clientCalls   []string // IDs of the client tool calls, in order
+	stopDetails   interface{} // stop_details of the current upstream message: a refusal's category
+	sawStructure  bool        // a StructuredOutput call was seen in the current message
+	sawClientTool bool        // a native call to a client tool was seen
+	clientCalls   []string    // IDs of the client tool calls, in order
 
 	lastPing time.Time
 }
@@ -80,7 +81,7 @@ func (r *relay) reset(sink eventSink) {
 	r.sink = sink
 	r.started, r.finished, r.hasBlock = false, false, false
 	r.index, r.kind, r.next = map[int]int{}, map[int]string{}, 0
-	r.stopReason, r.stopSequence, r.sawStructure, r.sawClientTool = "", nil, false, false
+	r.stopReason, r.stopSequence, r.stopDetails, r.sawStructure, r.sawClientTool = "", nil, nil, false, false
 	r.clientCalls = nil
 }
 
@@ -113,7 +114,7 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 	switch ev.Type {
 	case "message_start":
 		r.cur = Usage{}
-		r.stopReason, r.stopSequence = "", nil
+		r.stopReason, r.stopSequence, r.stopDetails = "", nil, nil
 		if ev.Message != nil {
 			r.cur = ev.Message.Usage
 			if r.messageID == "" {
@@ -192,6 +193,9 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 		}
 		if s, ok := ev.Delta["stop_sequence"].(string); ok {
 			r.stopSequence = &s
+		}
+		if d, ok := ev.Delta["stop_details"]; ok {
+			r.stopDetails = d
 		}
 		if ev.Usage != nil {
 			mergeUsage(&r.cur, *ev.Usage)
@@ -362,6 +366,13 @@ func (r *relay) finish(stopReason string) error {
 	} else if stopReason == "" || stopReason == "tool_use" {
 		stopReason = "end_turn" // internal tool calls are never exposed
 	}
+	// stop_details belong to the upstream stop reason; a refusal's category is
+	// how the client (or a relay in front of the bridge) tells why it was
+	// refused. A stop reason the bridge chose has none.
+	var stopDetails interface{}
+	if stopReason == r.stopReason {
+		stopDetails = r.stopDetails
+	}
 	usage := r.total
 	usage.add(r.cur)
 	var stopSeq interface{}
@@ -370,12 +381,23 @@ func (r *relay) finish(stopReason string) error {
 	}
 	if err := r.sink.send("message_delta", map[string]interface{}{
 		"type":  "message_delta",
-		"delta": map[string]interface{}{"stop_reason": stopReason, "stop_sequence": stopSeq},
+		"delta": map[string]interface{}{"stop_reason": stopReason, "stop_sequence": stopSeq, "stop_details": stopDetails},
 		"usage": usageMap(usage),
 	}); err != nil {
 		return err
 	}
 	return r.sink.send("message_stop", map[string]interface{}{"type": "message_stop"})
+}
+
+// refusalCategory is the usage-policy category named by a refusal's
+// stop_details, or "none" when the upstream named none.
+func refusalCategory(details interface{}) string {
+	if m, ok := details.(map[string]interface{}); ok {
+		if c, ok := m["category"].(string); ok && c != "" {
+			return c
+		}
+	}
+	return "none"
 }
 
 func usageMap(u Usage) map[string]interface{} {
@@ -479,6 +501,7 @@ func (c *collector) send(event string, p map[string]interface{}) error {
 	case "message_delta":
 		d, _ := p["delta"].(map[string]interface{})
 		c.resp.StopReason, _ = d["stop_reason"].(string)
+		c.resp.StopDetails = d["stop_details"]
 		if s, ok := d["stop_sequence"].(string); ok {
 			c.resp.StopSequence = &s
 		}
@@ -584,7 +607,7 @@ func emitFullMessage(sink eventSink, resp *AnthropicResponse) error {
 	}
 	add("message_delta", map[string]interface{}{
 		"type":  "message_delta",
-		"delta": map[string]interface{}{"stop_reason": resp.StopReason, "stop_sequence": stopSeq},
+		"delta": map[string]interface{}{"stop_reason": resp.StopReason, "stop_sequence": stopSeq, "stop_details": resp.StopDetails},
 		"usage": usageMap(resp.Usage),
 	})
 	add("message_stop", map[string]interface{}{"type": "message_stop"})
