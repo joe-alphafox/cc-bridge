@@ -216,8 +216,9 @@ func (u *Usage) add(o Usage) {
 
 // ErrorResponse represents an API error.
 type ErrorResponse struct {
-	Type  string      `json:"type"`
-	Error ErrorDetail `json:"error"`
+	Type      string      `json:"type"`
+	Error     ErrorDetail `json:"error"`
+	RequestID string      `json:"request_id,omitempty"`
 }
 
 // ErrorDetail contains error details.

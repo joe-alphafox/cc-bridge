@@ -56,6 +56,7 @@ func newServer(cfg Config) *server {
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/messages", s.requireAuth(http.HandlerFunc(s.handleMessages)))
+	mux.Handle("/v1/messages/count_tokens", s.requireAuth(http.HandlerFunc(s.handleCountTokens)))
 	mux.Handle("/v1/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	mux.Handle("/v1/models/", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	// Some clients append /models to a base URL without /v1.
@@ -64,7 +65,18 @@ func (s *server) routes() http.Handler {
 	mux.Handle("/stats", s.requireAuth(http.HandlerFunc(s.handleStats)))
 	mux.Handle("/usage", s.requireAuth(http.HandlerFunc(s.handleUsage)))
 	mux.HandleFunc("/health", s.handleHealth)
-	return mux
+	mux.HandleFunc("/", handleNotFound)
+	return withRequestID(mux)
+}
+
+// withRequestID gives every response a request-id header, as the Messages API
+// does, so a client's error report names the request in the bridge's log.
+// Error bodies repeat it as request_id (writeErrorResponse, sseSink.fail).
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("request-id", "req_"+randomID(24))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireAuth checks x-api-key or Authorization: Bearer when a key is configured.
@@ -161,6 +173,13 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.traceRequest(r, req, messages, withRelayNotice(system), countRole(req.Messages, "system"))
 	}
 	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
+	if primary == "" {
+		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "model: "+req.Model)
+		return
+	}
+	if wantsContext1M(r.Header) {
+		primary, fallback = with1MContext(primary), with1MContext(fallback)
+	}
 	spec := runSpec{Model: primary, Effort: resolveEffort(req), MaxTokens: req.MaxTokens}
 	opts := relayOptions{includeThinking: wantsThinking(req), thinkingUpdates: wantsThinkingUpdates(req)}
 
@@ -629,7 +648,6 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK"))
 }
 
-// writeErrorResponse writes an Anthropic-formatted error response.
 // writeAPIError writes ae as an Anthropic error response.
 func writeAPIError(w http.ResponseWriter, ae *apiError) {
 	if ae.RetryAfter > 0 {
@@ -644,7 +662,7 @@ func writeErrorResponse(w http.ResponseWriter, statusCode int, errorType, messag
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	resp := ErrorResponse{Type: "error", Error: ErrorDetail{Type: errorType, Message: message}}
+	resp := ErrorResponse{Type: "error", Error: ErrorDetail{Type: errorType, Message: message}, RequestID: w.Header().Get("request-id")}
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.Printf("Error encoding error response: %v", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,8 @@ func TestResolveModel(t *testing.T) {
 		{"claude-opus-5-5", "passthrough", "claude-opus-5-5", "opus"},
 		{"claude-3-5-haiku-20241022", "passthrough", "claude-3-5-haiku-20241022", "haiku"},
 		{"claude-nonexistent-9", "passthrough", "claude-nonexistent-9", ""},
-		{"gpt-4o", "passthrough", "sonnet", ""},
+		{"gpt-4o", "passthrough", "", ""},
+		{"opus-latest", "passthrough", "opus", ""},
 		{"claude-fable-5-2", "alias", "fable", ""},
 		{"claude-sonnet-4-20250514", "alias", "sonnet", ""},
 		{"whatever", "alias", "sonnet", ""},
@@ -260,8 +262,12 @@ func TestGeneratedIDsAreUnique(t *testing.T) {
 		}
 		seen[id] = true
 	}
-	if !strings.HasPrefix(generateMessageID(), "msg_") {
-		t.Error("message id prefix")
+	// IDs take the Messages API's form: its prefix, then the random part.
+	if id := generateMessageID(); !regexp.MustCompile(`^msg_[A-Za-z0-9]{24}$`).MatchString(id) {
+		t.Errorf("message id %q", id)
+	}
+	if id := generateToolID(); !regexp.MustCompile(`^toolu_[A-Za-z0-9]{24}$`).MatchString(id) {
+		t.Errorf("tool id %q", id)
 	}
 }
 
@@ -366,6 +372,27 @@ func TestMessages_InitializeRejected(t *testing.T) {
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(data), "initialize request: bad systemPrompt") {
 		t.Errorf("status %d: %s", resp.StatusCode, data)
+	}
+}
+
+// A CLI failure reaches the client as Anthropic's 500, named by the request ID
+// the response header carries. Its stderr, which can name local paths, stays
+// in the bridge's log.
+func TestMessages_CLIFailureKeepsStderrInTheLog(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	t.Setenv("FAKE_CLI_STDERR", "Error: cannot read /home/operator/.claude/settings.json")
+	resp := f.post(`{"model":"haiku","messages":[{"role":"user","content":"hi"}]}`)
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(string(data), "/home/operator") {
+		t.Fatalf("status %d: %s", resp.StatusCode, data)
+	}
+	var body ErrorResponse
+	if err := json.Unmarshal(data, &body); err != nil {
+		t.Fatal(err)
+	}
+	id := resp.Header.Get("request-id")
+	if !strings.HasPrefix(id, "req_") || body.RequestID != id || body.Error.Type != "api_error" {
+		t.Errorf("request-id %q, body %+v", id, body)
 	}
 }
 

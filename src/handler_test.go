@@ -469,6 +469,99 @@ func TestMessages_UnknownModelReturns404(t *testing.T) {
 	}
 }
 
+// A name that is no Claude model gets the Messages API's 404 without running
+// the CLI, instead of an answer from a model the client never asked for.
+func TestMessages_NonClaudeModelReturns404WithoutRunningTheCLI(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	resp := f.post(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusNotFound || e.Error.Type != "not_found_error" || e.Error.Message != "model: gpt-4o" {
+		t.Fatalf("status %d, error %+v", resp.StatusCode, e)
+	}
+	if calls := f.calls(); len(calls) != 1 || calls[0] != "" {
+		t.Errorf("the CLI ran: %q", calls)
+	}
+}
+
+// The context-1m beta selects the CLI's 1M-context model, for the fallback
+// alias too.
+func TestMessages_Context1MBetaSelectsThe1MModel(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	decodeMessage(t, f.post(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`,
+		"anthropic-beta", "interleaved-thinking-2025-05-14, context-1m-2025-08-07"))
+	decodeMessage(t, f.post(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	calls := f.calls()
+	if len(calls) != 2 || !strings.Contains(calls[0], "--model claude-sonnet-5-5[1m] ") || strings.Contains(calls[1], "[1m]") {
+		t.Errorf("calls = %q", calls)
+	}
+	if got := with1MContext("sonnet"); got != "sonnet[1m]" {
+		t.Errorf("fallback alias = %q", got)
+	}
+	if got := with1MContext("claude-sonnet-5-5[1M]"); got != "claude-sonnet-5-5[1M]" {
+		t.Errorf("already 1M = %q", got)
+	}
+}
+
+// count_tokens answers with a local estimate and never runs the CLI, which
+// could only count by sending the request to the model.
+func TestCountTokens(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	count := func(body string) (int, *http.Response) {
+		req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/messages/count_tokens", strings.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			InputTokens int `json:"input_tokens"`
+		}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return out.InputTokens, resp
+	}
+	short, resp := count(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusOK || short < 1 || short > 10 {
+		t.Fatalf("status %d, short = %d", resp.StatusCode, short)
+	}
+	long, _ := count(`{"model":"claude-sonnet-5-5","system":"` + strings.Repeat("word ", 400) + `","messages":[{"role":"user","content":"hi"}]}`)
+	if long < 400 || long > 700 {
+		t.Errorf("2000 characters of English = %d tokens, want about 500", long)
+	}
+	cjk, _ := count(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"` + strings.Repeat("你好", 100) + `"}]}`)
+	if cjk < 200 || cjk > 220 {
+		t.Errorf("200 CJK characters = %d tokens, want about 200", cjk)
+	}
+	image, _ := count(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + strings.Repeat("A", 100000) + `"}}]}]}`)
+	if image < imageTokenEstimate || image > imageTokenEstimate+20 {
+		t.Errorf("one image = %d tokens, want about %d", image, imageTokenEstimate)
+	}
+	if _, resp := count(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("non-Claude model: status %d", resp.StatusCode)
+	}
+	if _, resp := count(`{"model":"claude-sonnet-5-5"}`); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("missing messages: status %d", resp.StatusCode)
+	}
+	if calls := f.calls(); len(calls) != 1 || calls[0] != "" {
+		t.Errorf("the CLI ran: %q", calls)
+	}
+}
+
+// Any other path answers with the Messages API's JSON 404, not Go's text.
+func TestUnknownPathReturnsJSON404(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl")
+	resp, err := http.Post(f.srv.URL+"/v1/complete", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var e ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&e)
+	if resp.StatusCode != http.StatusNotFound || e.Type != "error" || e.Error.Type != "not_found_error" || !strings.HasPrefix(e.RequestID, "req_") {
+		t.Errorf("status %d, body %+v", resp.StatusCode, e)
+	}
+}
+
 func TestMessages_ThinkingFilteredUnlessRequested(t *testing.T) {
 	f := newFakeCLI(t, "thinking.jsonl")
 	msg := decodeMessage(t, f.post(`{"model":"sonnet","messages":[{"role":"user","content":"Is 391 prime?"}]}`))
