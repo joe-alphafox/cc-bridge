@@ -539,15 +539,15 @@ message = client.messages.create(
     model="claude-sonnet-5-5",
     max_tokens=8000,
     messages=[{"role": "user", "content": "What is 127 * 43?"}],
-    thinking={"type": "enabled", "budget_tokens": 5000}   # → --effort medium
+    thinking={"type": "enabled", "budget_tokens": 5000, "display": "summarized"}   # → --effort medium --thinking-display summarized
 )
 
 # content may include a thinking block before the answer:
-# content[0].type == "thinking"   (thinking text omitted by the CLI, signature present)
+# content[0].type == "thinking"   (summarized thinking text, signature present)
 # content[-1].type == "text"
 ```
 
-The CLI does not expose the thinking text, so `thinking` is empty; the model decides whether to think at all at lower effort levels.
+With `display: "summarized"` the thinking block carries the API's summary of the thinking, as the Messages API returns it. Without it (or with `"omitted"`), `thinking` is empty and only the signature is returned. The model decides whether to think at all at lower effort levels.
 
 ---
 

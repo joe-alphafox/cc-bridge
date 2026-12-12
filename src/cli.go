@@ -57,11 +57,14 @@ func (c Config) cliWorkDir() string {
 // conversation's history is a session file passed with --resume, and its
 // last user message is sent on stdin after the initialize request.
 type runSpec struct {
-	Model     string
-	Effort    string
-	System    string
-	Schema    map[string]interface{} // structured output schema, nil for none
-	MaxTokens int
+	Model  string
+	Effort string
+	// ThinkingDisplay is passed as --thinking-display ("" for the CLI's
+	// default, which omits the thinking text).
+	ThinkingDisplay string
+	System          string
+	Schema          map[string]interface{} // structured output schema, nil for none
+	MaxTokens       int
 	// Stdin is the user message (a stream-json line) sent after the
 	// initialize request. Empty when Continue is set.
 	Stdin []byte
@@ -140,6 +143,9 @@ func buildCLIArgs(spec runSpec) []string {
 	}
 	if spec.Effort != "" {
 		args = append(args, "--effort", spec.Effort)
+	}
+	if spec.ThinkingDisplay != "" {
+		args = append(args, "--thinking-display", spec.ThinkingDisplay)
 	}
 	return args
 }
@@ -296,6 +302,19 @@ func resolveEffort(req AnthropicRequest) string {
 // wantsThinking reports whether thinking blocks should be returned to the client.
 func wantsThinking(req AnthropicRequest) bool {
 	return req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive")
+}
+
+// cliThinkingDisplays are the thinking.display values the CLI accepts.
+var cliThinkingDisplays = map[string]bool{"summarized": true, "omitted": true, "highlights": true}
+
+// thinkingDisplay returns the --thinking-display value for a request: the
+// client's thinking.display when it enabled thinking and the CLI accepts the
+// value. "updates" and an unset display keep the CLI's default (no text).
+func thinkingDisplay(req AnthropicRequest) string {
+	if wantsThinking(req) && cliThinkingDisplays[req.Thinking.Display] {
+		return req.Thinking.Display
+	}
+	return ""
 }
 
 // wantsThinkingUpdates reports whether the client accepts thinking progress

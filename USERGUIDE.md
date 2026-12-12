@@ -309,7 +309,9 @@ The `context-1m` beta (`anthropic-beta: context-1m-2025-08-07`) selects the mode
 
 ### Extended thinking
 
-Thinking blocks are only returned when the request sets `thinking` (`enabled` or `adaptive`); otherwise they are filtered out. A `budget_tokens` value is mapped to the CLI's effort level (< 4k → `low`, < 16k → `medium`, < 32k → `high`, < 64k → `xhigh`, otherwise `max`); `output_config.effort` takes precedence. The CLI does not expose the thinking text itself, so thinking blocks carry an empty `thinking` field and a valid `signature`.
+Thinking blocks are only returned when the request sets `thinking` (`enabled` or `adaptive`); otherwise they are filtered out. A `budget_tokens` value is mapped to the CLI's effort level (< 4k → `low`, < 16k → `medium`, < 32k → `high`, < 64k → `xhigh`, otherwise `max`); `output_config.effort` takes precedence. `thinking.display` is passed to the CLI as `--thinking-display`: `"summarized"` returns the API's summary of the thinking in the `thinking` field, `"omitted"` or no `display` returns an empty `thinking` field and a valid `signature`. `"updates"` streams progress updates without text.
+
+Earlier thinking blocks in the history are not replayed: the CLI drops the thinking of a resumed conversation whose earlier context it did not record itself, and the bridge writes the history from the client's messages.
 
 ### Vision Support
 

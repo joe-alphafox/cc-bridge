@@ -45,7 +45,7 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 | `src/mcp.go` | Client tools as an SDK MCP server (answers the CLI's `control_request`s); tool renames; held permissions and delivered results |
 | `src/park.go` | Parked CLIs between an agent's tool calls: pool, follow-up matching (`parkKey`, `toolFollowUp`), tool_result → MCP result |
 | `src/websearch.go` | Web search server tool via the CLI's own WebSearch tool |
-| `src/selfcheck.go` | Periodic check: CLI version, required flags, login (`/health` 503 while failing) |
+| `src/selfcheck.go` | Periodic check: CLI version, required flags (the hidden `--thinking-display` is probed with an invalid value), login (`/health` 503 while failing) |
 | `src/env.go` | Environment for CLI processes (inherited Claude Code variables removed) |
 | `src/usage.go` | `/usage` (CLI `get_usage`), rate-limit events, CLI error mapping |
 | `src/trace.go` | `CC_BRIDGE_TRACE` request structure log (hashes only) |
@@ -70,7 +70,7 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 - **Legacy mode** (assistant prefill, `tool_choice` any/tool, or `CC_BRIDGE_TOOL_MODE=emulate`): one stream-json user turn (multi-turn becomes a transcript) and prompt-based tool emulation.
 - **Web search** (`websearch.go`): a request whose only tool is `web_search_*` runs with `--tools WebSearch --allowedTools WebSearch`; the CLI's `tool_use_result` (query, titles, URLs) becomes `server_tool_use` + `web_search_tool_result` blocks.
 - **Models** (`resolveModel`): exact `claude-*` IDs pass through; on a 404 `not_found_error` before any output, retry once with the family alias (`fable`/`opus`/`sonnet`/`haiku`). `CC_BRIDGE_MODEL_MODE=alias` restores old alias-only mapping.
-- **Thinking**: `thinking.budget_tokens` / `output_config.effort` → `--effort`. Thinking blocks are forwarded only if the client enabled thinking. The CLI omits thinking text (empty `thinking`, real `signature`).
+- **Thinking**: `thinking.budget_tokens` / `output_config.effort` → `--effort`; `thinking.display` `summarized`, `omitted` or `highlights` → `--thinking-display` (`thinkingDisplay`; the flag is hidden from `--help`). Thinking blocks are forwarded only if the client enabled thinking. Without a display the CLI omits thinking text (empty `thinking`, real `signature`). Replaying earlier thinking does not work: on resume, the CLI drops every thinking block that follows a context it did not record itself (its own context attachments: environment, model, tool and skill listings, date), so thinking written into a bridge session file never reaches the API. Measured with 2.1.341: input tokens are identical with and without the blocks.
 - **Structured output** (`schemaMode`): the CLI implements the JSON schema (`jsonSchema` in the initialize request) with an internal `StructuredOutput` tool. The relay turns that tool call into a text block, buffers per attempt, and commits once the CLI's `tool_result` says it was accepted. If the model answers in plain text first, the CLI re-prompts it; the bridge waits.
 - **Tool emulation** (legacy): tool definitions go into the system prompt; the model replies with `{"type":"tool_use",...}` JSON, converted to `tool_use` blocks (`applyToolEmulation`). `tool_choice` `any`/`tool` add a JSON schema. If the model calls a client tool natively, the relay forwards it as `tool_use` and stops the CLI. Replies may be `text + tool call JSON` (one call per line): `extractToolCalls` splits them into text and `tool_use` blocks. When streaming, `toolStreamer` streams text live, holds back anything that could start a tool call (`{`, `[`, backtick) until it is clear, and captures the rest of the block once a `"type":"tool_use"` marker appears.
 - **Prompt cache**: the system prompt passed to the CLI always starts with `relayMarker` (`x-anthropic-billing-header:`). Without it the CLI 2.1.33x sends `"thread":{"type":"create"}` to the first-party API and no cache breakpoint on the last assistant message, so every request rewrites the history (one CLI process per request never continues the thread). The CLI's cwd is a fixed path because it is part of the prompt. Test cache behaviour with a clean environment (`env -i`): a bridge started from a Claude Code shell inherits `CLAUDE_CODE_*` variables that change the CLI's requests.
@@ -129,5 +129,5 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 ## Known Limitations
 
 1. `temperature`, `top_p`, `top_k`, `stop_sequences` are accepted but ignored (no CLI flags).
-2. Earlier thinking blocks in the history are not replayed. Forced `tool_choice` and prefill use prompt-based emulation.
+2. Earlier thinking blocks in the history are not replayed (the CLI drops them on resume, see Thinking); only a parked run keeps its own thinking. Forced `tool_choice` and prefill use prompt-based emulation.
 3. Every request starts a new CLI process (about a second of overhead).
