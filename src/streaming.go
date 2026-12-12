@@ -116,8 +116,11 @@ func (t *toolStreamer) send(event string, p map[string]interface{}) error {
 
 	case "message_delta":
 		if t.toolCalls {
-			if d, ok := p["delta"].(map[string]interface{}); ok && d["stop_reason"] != "max_tokens" {
+			// A refusal stays a refusal, so the client and any relay in front
+			// of the bridge still see that the upstream refused.
+			if d, ok := p["delta"].(map[string]interface{}); ok && d["stop_reason"] != "max_tokens" && d["stop_reason"] != "refusal" {
 				d["stop_reason"] = "tool_use"
+				d["stop_details"] = nil
 			}
 		}
 	}

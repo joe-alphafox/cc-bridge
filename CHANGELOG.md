@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.2
+
+### Fixed
+- A refusal reached the client without its `stop_details`, so the usage-policy category the API named (`cyber`, `reasoning_extraction`, ...) was lost. A relay in front of the bridge that decides by that category saw every refusal from the bridge as uncategorized. The `message_delta` of a stream and a full response now carry `stop_details` as the API sent them; a stop reason the bridge chose itself (`tool_use` for a client tool call, `end_turn`) carries `null`.
+- With emulated tools, a refusal after a tool call was reported as `tool_use`, hiding that the API refused. It stays `refusal`.
+- A web search whose last API call was refused was reported as `end_turn`. It is reported as `refusal`, with its `stop_details`.
+
+### Added
+- The request log line of a refusal ends with `refusal=<category>`, or `refusal=none` when the API named no category.
+
 ## 0.11.1
 
 ### Fixed

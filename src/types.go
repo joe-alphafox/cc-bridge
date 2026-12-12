@@ -177,7 +177,10 @@ type AnthropicResponse struct {
 	Model        string         `json:"model"`
 	StopReason   string         `json:"stop_reason"`
 	StopSequence *string        `json:"stop_sequence"`
-	Usage        Usage          `json:"usage"`
+	// StopDetails is the upstream's stop_details, passed on as received. A
+	// refusal names its usage-policy category here; null otherwise.
+	StopDetails interface{} `json:"stop_details"`
+	Usage       Usage       `json:"usage"`
 }
 
 // Usage represents token usage statistics.

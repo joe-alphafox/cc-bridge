@@ -24,6 +24,7 @@ type requestRecord struct {
 
 	respModel string
 	stop      string
+	refusal   string // category of a refusal (stop_details), "none" if it named none
 	usage     Usage
 	gotUsage  bool
 }
@@ -48,6 +49,10 @@ func (rec *requestRecord) observe(event string, p map[string]interface{}) {
 	case "message_delta":
 		if d, ok := p["delta"].(map[string]interface{}); ok {
 			rec.stop, _ = d["stop_reason"].(string)
+			rec.refusal = ""
+			if rec.stop == "refusal" {
+				rec.refusal = refusalCategory(d["stop_details"])
+			}
 		}
 		if u, ok := p["usage"].(map[string]interface{}); ok {
 			rec.usage = usageFromMap(u)
@@ -65,6 +70,10 @@ func (rec *requestRecord) observeResponse(resp *AnthropicResponse) {
 		rec.respModel = resp.Model
 	}
 	rec.stop = resp.StopReason
+	rec.refusal = ""
+	if rec.stop == "refusal" {
+		rec.refusal = refusalCategory(resp.StopDetails)
+	}
 	rec.usage = resp.Usage
 	rec.gotUsage = true
 }
@@ -177,6 +186,9 @@ func (s *server) finishRequest(ctx context.Context, rec *requestRecord, err erro
 			rec.stop, max(u.InputTokens, 0), max(u.CacheReadInputTokens, 0), max(u.CacheCreationInputTokens, 0), max(u.OutputTokens, 0))
 		if c := u.CacheCreation; c != nil && c.Ephemeral5m > 0 {
 			line += fmt.Sprintf(" cache_write_5m=%d", c.Ephemeral5m)
+		}
+		if rec.refusal != "" {
+			line += " refusal=" + rec.refusal
 		}
 	}
 	line += fmt.Sprintf(" dur=%.1fs", time.Since(rec.start).Seconds())

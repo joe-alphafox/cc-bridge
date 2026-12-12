@@ -373,8 +373,9 @@ func applyToolEmulation(resp *AnthropicResponse) *AnthropicResponse {
 	}
 	out := *resp
 	out.Content = content
-	if resp.StopReason != "max_tokens" {
+	if resp.StopReason != "max_tokens" && resp.StopReason != "refusal" {
 		out.StopReason = "tool_use"
+		out.StopDetails = nil
 	}
 	return &out
 }
