@@ -30,11 +30,11 @@ func randomID(n int) string {
 	return string(buf)
 }
 
-// generateMessageID creates a unique message ID.
-func generateMessageID() string { return "msg_bridge_" + randomID(24) }
+// generateMessageID creates a unique message ID in the Messages API's form.
+func generateMessageID() string { return "msg_" + randomID(24) }
 
-// generateToolID creates a unique tool use ID.
-func generateToolID() string { return "toolu_bridge_" + randomID(24) }
+// generateToolID creates a unique tool use ID in the Messages API's form.
+func generateToolID() string { return "toolu_" + randomID(24) }
 
 // builtinToolSpecs describes Anthropic-defined (schema-less) tools so the
 // model knows their input format. They are emulated like any client tool.

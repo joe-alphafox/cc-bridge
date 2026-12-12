@@ -279,7 +279,9 @@ To see which models are available, call `GET /v1/models` (works with `client.mod
 curl http://localhost:8321/v1/models -H "x-api-key: $KEY"
 ```
 
-If the CLI does not know an ID (for example a retired model such as `claude-3-5-haiku-20241022`), CC-Bridge retries once with the alias of the same family. Names that are not Claude model IDs (e.g. `gpt-4o`) are mapped to `sonnet`. Set `CC_BRIDGE_MODEL_MODE=alias` to always map to family aliases, as older versions did.
+If the CLI does not know an ID (for example a retired model such as `claude-3-5-haiku-20241022`), CC-Bridge retries once with the alias of the same family. A name that is not a Claude model ID but names a family (`opus-latest`) runs on that family. Any other name (e.g. `gpt-4o`) gets `404 not_found_error`, as the API answers it. Set `CC_BRIDGE_MODEL_MODE=alias` to map every name to a family alias, `sonnet` when it names none, as older versions did.
+
+The `context-1m` beta (`anthropic-beta: context-1m-2025-08-07`) selects the model's 1M-context window, the CLI's `[1m]` model name. Your Claude Code login must have 1M context for that model.
 
 ### Request Parameters
 
@@ -388,6 +390,7 @@ message = client.messages.create(
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/v1/messages` | POST | Create message (streaming/non-streaming) |
+| `/v1/messages/count_tokens` | POST | Estimate the input tokens of a request, without a model call: about four characters a token for ASCII text, one per character otherwise, 1600 per image or document |
 | `/v1/models` | GET | List the models your Claude Code login can use (`limit`, `after_id`, `before_id`) |
 | `/v1/models/{model_id}` | GET | Get one model by ID or alias (e.g. `opus`, `haiku`) |
 | `/models`, `/models/{model_id}` | GET | Same as above, without the `/v1` prefix |

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- A model name that is not a Claude model and names no family (e.g. `gpt-4o`) gets `404 not_found_error`, as the API answers it. It used to run on `sonnet`, so the answer and the logged usage named a model the client never asked for. `CC_BRIDGE_MODEL_MODE=alias` keeps the old mapping.
+- A CLI that fails without a result answers `500 Internal server error`; its stderr, which can name local paths and settings, goes to the log only. A rejected `initialize` request still reaches the client with its reason.
+- Message and tool use IDs the bridge makes up take the API's form, `msg_…` and `toolu_…`, without `bridge_`.
+
+### Added
+- `POST /v1/messages/count_tokens` estimates input tokens locally, without a model call. Clients such as Claude Code size their context with it; before, they got a plain-text 404.
+- The `context-1m` beta header selects the CLI's `[1m]` model.
+- Every response has a `request-id` header, and every error body a `request_id` field, as the API's do. Any other path answers with the API's JSON `404 not_found_error`.
+
 ## 0.11.2
 
 ### Fixed

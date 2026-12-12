@@ -52,10 +52,14 @@ func (s *sseSink) fail(err error) {
 		writeAPIError(s.w, ae)
 		return
 	}
-	s.send("error", map[string]interface{}{
+	payload := map[string]interface{}{
 		"type":  "error",
 		"error": map[string]interface{}{"type": ae.Type, "message": ae.Message},
-	})
+	}
+	if id := s.w.Header().Get("request-id"); id != "" {
+		payload["request_id"] = id
+	}
+	s.send("error", payload)
 }
 
 // toolStreamer streams a tool-enabled reply live while it is ordinary text.

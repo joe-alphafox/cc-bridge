@@ -471,7 +471,7 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 | Feature | Status | Reason |
 |---------|--------|--------|
 | Thinking text | ⚠️ Omitted | Thinking blocks are real but the CLI does not expose their text |
-| Beta headers | ❌ | CLI blocks custom `anthropic-beta` headers |
+| Beta headers | ⚠️ `context-1m` only | `context-1m` selects the CLI's `[1m]` model; the CLI blocks other custom `anthropic-beta` headers |
 
 ---
 

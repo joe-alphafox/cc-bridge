@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -222,6 +224,7 @@ func familyAlias(model string) string {
 
 // resolveModel picks the --model value and an optional fallback to retry
 // with when the CLI reports the model as unknown (e.g. a retired model ID).
+// An empty primary means the model is not one the bridge serves.
 func resolveModel(model, mode string) (primary, fallback string) {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if cliModelAliases[m] {
@@ -238,12 +241,32 @@ func resolveModel(model, mode string) (primary, fallback string) {
 		// Pass the exact model ID through; fall back to the family alias.
 		return model, alias
 	}
-	// Non-Claude names (e.g. a client hard-coding another vendor's model):
-	// keep the historical behaviour of mapping to a family, default sonnet.
-	if alias == "" {
-		alias = "sonnet"
-	}
+	// A name that is not a Claude model but names a family (e.g. "opus-latest")
+	// runs on that family. Any other name gets the Messages API's 404: running
+	// it on sonnet would answer, and log usage, under a model never asked for.
 	return alias, ""
+}
+
+// with1MContext returns model with Claude Code's 1M-context suffix, the CLI's
+// form of the context-1m beta.
+func with1MContext(model string) string {
+	if model == "" || strings.HasSuffix(strings.ToLower(model), "[1m]") {
+		return model
+	}
+	return model + "[1m]"
+}
+
+// wantsContext1M reports whether the client asked for the 1M context window
+// with the anthropic-beta header (context-1m-YYYY-MM-DD).
+func wantsContext1M(h http.Header) bool {
+	for _, value := range h.Values("anthropic-beta") {
+		for _, beta := range strings.Split(value, ",") {
+			if strings.HasPrefix(strings.TrimSpace(beta), "context-1m") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var validEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
@@ -601,17 +624,23 @@ func (p *cliProcess) exitError() *apiError {
 	if errors.Is(p.ctx.Err(), context.DeadlineExceeded) {
 		return newAPIError(504, "timeout_error", "Claude CLI timed out")
 	}
-	msg := strings.TrimSpace(p.stderr.String())
+	// stderr and the exit status can name local paths and settings, so they
+	// stay in the log. The initialize rejection is about the request's own
+	// system prompt or schema, so the client gets it.
+	detail := strings.TrimSpace(p.stderr.String())
+	if detail == "" && err != nil {
+		detail = err.Error()
+	}
+	if detail != "" {
+		log.Printf("Claude CLI failed: %s", truncate(detail, 2000))
+	}
 	if p.initErr != "" {
-		msg = strings.TrimSpace("initialize request: " + p.initErr + "\n" + msg)
+		return newAPIError(500, "api_error", "initialize request: "+p.initErr)
 	}
-	if msg == "" && err != nil {
-		msg = err.Error()
+	if detail == "" {
+		return newAPIError(500, "api_error", "Claude CLI exited without a result")
 	}
-	if msg == "" {
-		msg = "Claude CLI exited without a result"
-	}
-	return newAPIError(500, "api_error", "Claude CLI failed: "+msg)
+	return newAPIError(500, "api_error", "Internal server error")
 }
 
 // tailBuffer keeps the last max bytes written to it.

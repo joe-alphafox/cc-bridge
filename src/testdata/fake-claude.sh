@@ -13,6 +13,7 @@
 #   FAKE_CLI_MCP_FIXTURE  with --mcp-config (client tools): replay this
 #                      fixture instead and exit 1
 #   FAKE_CLI_HANG      if set, keep running after the fixture (until killed)
+#   FAKE_CLI_STDERR    write this to stderr and exit 1 without output
 #   FAKE_CLI_SESSION   file that receives a copy of the --resume session file
 #   FAKE_CLI_ENVALL    file that receives the CLAUDE_*/ENABLE_* environment
 #   FAKE_CLI_MCP_OUT   with --mcp-config: send an MCP tools/list control
@@ -61,6 +62,10 @@ if [ -n "$await" ]; then
 elif [ -n "$FAKE_CLI_STDIN" ]; then cat > "$FAKE_CLI_STDIN"; else cat > /dev/null; fi
 [ -n "$FAKE_CLI_ENVALL" ] && env | grep -E '^(CLAUDE_|ENABLE_)' | sort > "$FAKE_CLI_ENVALL"
 [ -n "$FAKE_CLI_ENV" ] && printf '%s' "$CLAUDE_CODE_MAX_OUTPUT_TOKENS" > "$FAKE_CLI_ENV"
+if [ -n "$FAKE_CLI_STDERR" ]; then
+  printf '%s\n' "$FAKE_CLI_STDERR" >&2
+  exit 1
+fi
 if [ -n "$FAKE_CLI_BAD_MODEL" ] && [ "$model" = "$FAKE_CLI_BAD_MODEL" ]; then
   cat "$FAKE_CLI_BAD_FIXTURE"
   exit 1
