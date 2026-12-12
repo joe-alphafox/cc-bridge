@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.1
+
+### Changed
+- Waiting for the CLI to write a reply to its transcript reads only what was appended since the previous check. Each check, every 25 ms for up to 5 s, read the whole transcript: on an 18 MB transcript of a long session that took 10 ms of CPU and 35 MB of allocations on an Intel N150, about 1.2 s of CPU for a tool step. It now takes about 20 µs.
+
 ## 0.13.0
 
 ### Added

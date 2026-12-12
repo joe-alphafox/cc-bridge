@@ -263,6 +263,11 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 					// The parked CLI writes on in the transcript kept for it.
 					if e := s.transcripts.take(reuseKey); e != nil && e.wait(r.Context().Done()) {
 						tr.path = e.path
+						// The CLI writes its next reply only once it has the
+						// results: it follows what the file holds now.
+						if fi, err := os.Stat(tr.path); err == nil {
+							tr.size = fi.Size()
+						}
 					}
 				}
 				if s.respondParked(w, r, req, run, results, opts, next) {
@@ -771,10 +776,14 @@ func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *colle
 	key := conversationKey(t.model, t.nativeTools, append(append([]Message{}, t.messages...), msg))
 	t.handOver()
 	e := s.transcripts.add(key, parkCalls)
-	path, sessionID, msgID, blocks := t.path, p.sessionID, rl.messageID, rl.upstreamBlocks
+	path, size, sessionID, msgID, blocks := t.path, t.size, p.sessionID, rl.messageID, rl.upstreamBlocks
+	flush := s.cfg.TranscriptFlush
+	if flush <= 0 {
+		flush = defaultTranscriptFlush
+	}
 	return func() {
 		go func() {
-			got, ok := awaitTranscript(path, s.cfg.ProjectsDir, s.cfg.SessionDir, sessionID, msgID, blocks, transcriptFlushTimeout)
+			got, ok := awaitTranscript(path, size, s.cfg.ProjectsDir, s.cfg.SessionDir, sessionID, msgID, blocks, flush)
 			if stop {
 				p.stop()
 			}

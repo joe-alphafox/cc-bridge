@@ -30,16 +30,16 @@ import (
 //
 // A transcript is registered once the CLI has written the reply to it: the
 // CLI writes the reply after printing it, so the bridge keeps the CLI
-// running until the reply is on disk (transcriptFlushTimeout), then stops
+// running until the reply is on disk (Config.TranscriptFlush), then stops
 // it. A follow-up that arrives earlier waits for that. Anything else (an
 // edited history, another bridge process, an expired or evicted transcript)
 // falls back to a session file written from the client's messages; the
 // CLI's transcript of that run is registered in turn, so the next request
 // can reuse it.
 
-// transcriptFlushTimeout bounds the wait for the CLI to write the reply to
-// its transcript (a variable for tests).
-var transcriptFlushTimeout = 5 * time.Second
+// defaultTranscriptFlush bounds the wait for the CLI to write the reply to
+// its transcript.
+const defaultTranscriptFlush = 5 * time.Second
 
 const transcriptPollInterval = 25 * time.Millisecond
 
@@ -357,54 +357,95 @@ func findProjectTranscript(projectsDir, id string) string {
 	return m[0]
 }
 
-// transcriptHasReply reports whether the transcript at path holds the
-// assistant message msgID with all its blocks (blocks upstream content
-// blocks; the CLI writes one entry per block, with apiBlockIndex).
-func transcriptHasReply(path, msgID string, blocks int) bool {
-	f, err := os.Open(path)
+// replyScan follows a transcript while the CLI appends to it, looking for
+// the entries of one assistant message (the CLI writes one entry per content
+// block, with apiBlockIndex). Each poll reads only the lines appended since
+// the previous one: a resumed transcript holds the whole conversation (tens
+// of MB in a long agent session) and the reply is appended at its end, so
+// reading it from the start on every poll cost milliseconds of CPU and the
+// file's size in allocations each time.
+type replyScan struct {
+	path     string
+	offset   int64 // start of the first line not read yet
+	msgID    []byte
+	seen     int
+	maxIndex int
+}
+
+// newReplyScan starts reading path at offset (the transcript's size before
+// the run: the reply can only follow it).
+func newReplyScan(path string, offset int64, msgID string) *replyScan {
+	return &replyScan{path: path, offset: offset, msgID: []byte(msgID), maxIndex: -1}
+}
+
+// poll reads the complete lines appended since the previous poll and reports
+// whether the transcript now holds the reply's blocks upstream content
+// blocks. An incomplete last line is read again on the next poll.
+func (s *replyScan) poll(blocks int) bool {
+	f, err := os.Open(s.path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	seen, maxIndex := 0, -1
+	if fi, err := f.Stat(); err == nil && fi.Size() < s.offset {
+		// Shorter than what was read: the file was rewritten; read it again.
+		s.offset, s.seen, s.maxIndex = 0, 0, -1
+	}
+	if _, err := f.Seek(s.offset, io.SeekStart); err != nil {
+		return false
+	}
 	r := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, err := r.ReadBytes('\n')
-		if len(line) > 0 && bytes.Contains(line, []byte(msgID)) {
-			var e struct {
-				Type          string `json:"type"`
-				APIBlockIndex *int   `json:"apiBlockIndex"`
-				Message       struct {
-					ID string `json:"id"`
-				} `json:"message"`
-			}
-			if json.Unmarshal(line, &e) == nil && e.Type == "assistant" && e.Message.ID == msgID {
-				seen++
-				if e.APIBlockIndex != nil && *e.APIBlockIndex > maxIndex {
-					maxIndex = *e.APIBlockIndex
-				}
-			}
-		}
 		if err != nil {
 			break
 		}
+		s.offset += int64(len(line))
+		s.match(line)
 	}
-	return seen >= blocks || (blocks > 0 && maxIndex >= blocks-1)
+	return s.seen >= blocks || (blocks > 0 && s.maxIndex >= blocks-1)
+}
+
+func (s *replyScan) match(line []byte) {
+	if !bytes.Contains(line, s.msgID) {
+		return
+	}
+	var e struct {
+		Type          string `json:"type"`
+		APIBlockIndex *int   `json:"apiBlockIndex"`
+		Message       struct {
+			ID string `json:"id"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.Message.ID != string(s.msgID) {
+		return
+	}
+	s.seen++
+	if e.APIBlockIndex != nil && *e.APIBlockIndex > s.maxIndex {
+		s.maxIndex = *e.APIBlockIndex
+	}
 }
 
 // awaitTranscript waits until the CLI wrote the reply msgID to its
-// transcript: path, or the file it started for sessionID in projectsDir. It
-// returns the transcript's path, moved into sessionDir if it is elsewhere.
-func awaitTranscript(path, projectsDir, sessionDir, sessionID, msgID string, blocks int, timeout time.Duration) (string, bool) {
+// transcript: path, read from offset (its size before the run), or the file
+// it started for sessionID in projectsDir. It returns the transcript's path,
+// moved into sessionDir if it is elsewhere.
+func awaitTranscript(path string, offset int64, projectsDir, sessionDir, sessionID, msgID string, blocks int, timeout time.Duration) (string, bool) {
 	if msgID == "" || blocks <= 0 {
 		return path, false
 	}
+	var scan *replyScan
+	if path != "" {
+		scan = newReplyScan(path, offset, msgID)
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if path == "" {
-			path = findProjectTranscript(projectsDir, sessionID)
+		if scan == nil {
+			if path = findProjectTranscript(projectsDir, sessionID); path != "" {
+				scan = newReplyScan(path, 0, msgID)
+			}
 		}
-		if path != "" && transcriptHasReply(path, msgID, blocks) {
+		if scan != nil && scan.poll(blocks) {
 			break
 		}
 		if time.Now().After(deadline) {
