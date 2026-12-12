@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 ### Changed
 - A model name that is not a Claude model and names no family (e.g. `gpt-4o`) gets `404 not_found_error`, as the API answers it. It used to run on `sonnet`, so the answer and the logged usage named a model the client never asked for. `CC_BRIDGE_MODEL_MODE=alias` keeps the old mapping.
