@@ -159,6 +159,8 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
 | `CC_BRIDGE_PARK_MAX` | `8` | Most Claude CLI processes kept waiting between an agent's tool calls (see Tool Use); `0` turns this off and every step resumes the conversation from a session file. Each waiting CLI is one Claude CLI process (memory, no concurrency slot); when the limit is reached the oldest one is stopped |
 | `CC_BRIDGE_PARK_TTL` | `10m` | How long a waiting CLI keeps waiting for the client's tool results before it is stopped (the next step then resumes from a session file) |
+| `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most Claude CLI transcripts kept for the next request of their conversation (see Extended thinking); `0` turns transcript reuse off and every request resumes from a session file written from its messages |
+| `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for the conversation's next request |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
@@ -311,7 +313,7 @@ The `context-1m` beta (`anthropic-beta: context-1m-2025-08-07`) selects the mode
 
 Thinking blocks are only returned when the request sets `thinking` (`enabled` or `adaptive`); otherwise they are filtered out. A `budget_tokens` value is mapped to the CLI's effort level (< 4k → `low`, < 16k → `medium`, < 32k → `high`, < 64k → `xhigh`, otherwise `max`); `output_config.effort` takes precedence. `thinking.display` is passed to the CLI as `--thinking-display`: `"summarized"` returns the API's summary of the thinking in the `thinking` field, `"omitted"` or no `display` returns an empty `thinking` field and a valid `signature`. `"updates"` streams progress updates without text.
 
-Earlier thinking blocks in the history are not replayed: the CLI drops the thinking of a resumed conversation whose earlier context it did not record itself, and the bridge writes the history from the client's messages.
+Earlier thinking reaches the model when the bridge can resume its own transcript of the conversation. The CLI keeps the thinking of a resumed conversation only after context it recorded itself, so the bridge keeps the CLI's transcript of each reply (`CC_BRIDGE_TRANSCRIPT_MAX`, `CC_BRIDGE_TRANSCRIPT_TTL`). When the next request's history is exactly the previous request's messages plus that reply, as Claude Code sends it, the bridge resumes that transcript (`mode=transcript` in the log). Otherwise (an edited history, a restarted bridge, another bridge behind a load balancer) it writes the history from the client's messages, and the earlier thinking is dropped. Reuse also keeps the prompt cache: a new turn writes a few hundred tokens to the cache instead of everything after the system prompt.
 
 ### Vision Support
 
@@ -447,7 +449,7 @@ const result = await client.messages.create({
 
 **How it works:** your tools are given to Claude as real tools. The bridge serves them to the CLI through an in-process MCP server with their original names and schemas, so Claude calls them natively: parallel calls, a message before the calls, and tool results with images all work as with the API. When Claude calls one of your tools, the bridge stops the CLI and returns the `tool_use` blocks (with `stop_reason: "tool_use"`). Tools are never executed on the bridge machine: the CLI has no built-in tools, its permission request for the call is never granted, and the MCP server cannot run anything. Anthropic-defined tools such as `bash_20250124` or `text_editor_20250728` are offered with their standard schema.
 
-Each request is sent to the CLI as a resumed conversation (a temporary Claude Code session file), so the model sees the real message structure, and the API's prompt cache reuses the previous turns: in a long agent session only the newest turn is processed again.
+Each request is sent to the CLI as a resumed conversation (the CLI's own transcript of the previous request, or a temporary Claude Code session file), so the model sees the real message structure, and the API's prompt cache reuses the previous turns: in a long agent session only the newest turn is processed again.
 
 Two cases use the older emulation (tool definitions in the system prompt, JSON replies converted to `tool_use`): `tool_choice` `any` / `tool` (enforced with a JSON schema), and requests whose last message is an assistant prefill. Set `CC_BRIDGE_TOOL_MODE=emulate` to use emulation for all tool requests.
 
@@ -569,7 +571,7 @@ Restarting the service (`systemctl --user restart cc-bridge`) lets running reque
 
 When all `--max-concurrency` CLI slots stay busy for `CC_BRIDGE_QUEUE_TIMEOUT` (60s), further requests get `529 overloaded_error`, which Claude Code and the SDKs retry automatically.
 
-The CLI runs in the empty directory `$TMPDIR/ccbridge-<uid>/work` (a fixed path, so restarts keep the prompt cache). Per-request session files live in `$TMPDIR/ccbridge-<uid>/<pid>-*` and are removed on exit; those of a process that was killed are removed at the next start.
+The CLI runs in the empty directory `$TMPDIR/ccbridge-<uid>/work` (a fixed path, so restarts keep the prompt cache). Per-request session files and the kept CLI transcripts live in `$TMPDIR/ccbridge-<uid>/<pid>-*` and are removed on exit; those of a process that was killed are removed at the next start.
 
 User services normally run only while you are logged in. To start the bridge at boot:
 

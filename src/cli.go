@@ -38,6 +38,9 @@ type Config struct {
 	Sandbox        *sandbox      // run the CLI in a bubblewrap sandbox (nil: off)
 	ParkMax        int           // most CLIs parked between an agent's tool calls (0: parking off)
 	ParkTTL        time.Duration // how long a parked CLI waits for the tool results
+	TranscriptMax  int           // most CLI transcripts kept for reuse (0: reuse off, no session persistence)
+	TranscriptTTL  time.Duration // how long a transcript is kept for the conversation's next request
+	ProjectsDir    string        // host directory where the CLI starts the transcripts of new sessions
 }
 
 // cliWorkDir is the CLI's working directory as the CLI sees it.
@@ -82,6 +85,13 @@ type runSpec struct {
 	ClientTools []mcpTool
 	// BuiltinTools are CLI tools the run may use (e.g. WebSearch).
 	BuiltinTools []string
+
+	// Persist lets the CLI write its transcript (transcripts.go); without
+	// it the run passes --no-session-persistence.
+	Persist bool
+	// FromTranscript: Resume is the CLI's own transcript of the previous
+	// request (for logs).
+	FromTranscript bool
 
 	legacy bool // single-turn transcript mode (for logs)
 }
@@ -128,7 +138,9 @@ func buildCLIArgs(spec runSpec) []string {
 	} else if len(spec.BuiltinTools) == 0 {
 		args = append(args, "--safe-mode")
 	}
-	args = append(args, "--no-session-persistence")
+	if !spec.Persist {
+		args = append(args, "--no-session-persistence")
+	}
 	if spec.ClientTools != nil {
 		// The CLI asks the bridge before running a tool (a can_use_tool
 		// control request). The bridge never answers: it returns the call to
@@ -422,6 +434,11 @@ type cliProcess struct {
 	initErr string // the CLI rejected the initialize request
 	// initTools are the tool names of the CLI's init line, for diagnostics.
 	initTools []string
+	// sessionID is the session of the init line (the transcript's name).
+	sessionID string
+	// childPID is the CLI's own PID in the sandbox (bwrap reports it): 0
+	// until known, -1 once the CLI exited. Unsandboxed, the CLI is cmd.
+	childPID *atomic.Int64
 
 	// Client tool calls (park.go): permission requests waiting for a
 	// result, and the results the client sent, by tool_use ID. Only the
@@ -478,7 +495,7 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	}
 	// In the sandbox, SIGTERM goes to the CLI itself (bwrap reports its PID),
 	// not to bwrap, whose death would kill the CLI at once.
-	var childPID atomic.Int64
+	childPID := new(atomic.Int64)
 	cmd.Cancel = func() error {
 		switch pid := childPID.Load(); {
 		case pid > 0:
@@ -518,7 +535,7 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	if statusW != nil {
 		statusW.Close()
 		if err == nil {
-			go readChildPID(statusR, &childPID)
+			go readChildPID(statusR, childPID)
 		} else {
 			statusR.Close()
 		}
@@ -529,12 +546,13 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 	}
 
 	p := &cliProcess{
-		cmd:    cmd,
-		out:    bufio.NewReaderSize(stdout, 256*1024),
-		stdin:  stdinPipe,
-		stderr: stderr,
-		cancel: cancel,
-		ctx:    ctx,
+		cmd:      cmd,
+		out:      bufio.NewReaderSize(stdout, 256*1024),
+		stdin:    stdinPipe,
+		stderr:   stderr,
+		cancel:   cancel,
+		ctx:      ctx,
+		childPID: childPID,
 	}
 	if len(stdin) > 0 {
 		if _, err := stdinPipe.Write(stdin); err != nil {
@@ -564,10 +582,14 @@ func (p *cliProcess) next() (cliLine, error) {
 					line.raw = append([]byte(nil), raw...)
 					if line.Subtype == "init" {
 						var init struct {
-							Tools []string `json:"tools"`
+							Tools     []string `json:"tools"`
+							SessionID string   `json:"session_id"`
 						}
 						if json.Unmarshal(raw, &init) == nil {
 							p.initTools = init.Tools
+							if init.SessionID != "" {
+								p.sessionID = init.SessionID
+							}
 						}
 					}
 				}
@@ -627,6 +649,18 @@ func (p *cliProcess) wait() error {
 // stop terminates the CLI if it is still running and reaps it. The CLI is
 // killed outright: a graceful exit could still send background requests.
 func (p *cliProcess) stop() {
+	// Kill the CLI itself first: killing bwrap leaves it running, and the
+	// SIGTERM of cancel lets it end the turn gracefully, which writes an
+	// aborted tool result for a pending permission request to its transcript.
+	var pid int64
+	if p.childPID != nil {
+		pid = p.childPID.Load()
+	}
+	if pid > 0 {
+		if proc, err := os.FindProcess(int(pid)); err == nil {
+			proc.Kill()
+		}
+	}
 	if p.cmd.Process != nil {
 		p.cmd.Process.Kill()
 	}

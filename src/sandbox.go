@@ -25,10 +25,13 @@ import (
 //
 // Mounts: /usr, /etc and the resolver directory read-only; the CLI binary at
 // sandboxCLI; the Claude config directory (~/.claude, with the login) read-
-// write, with its history, project and plugin directories hidden; a private
-// home holding a copy of ~/.claude.json without per-project history (the
-// real file is never written); this process's session directory read-only at
-// sandboxSessionDir. Nothing else of the host's home or /tmp is visible.
+// write, with its history and plugin directories hidden and its projects
+// directory replaced by <session directory>/projects (where the CLI starts
+// the transcripts of new sessions); a private home holding a copy of
+// ~/.claude.json without per-project history (the real file is never
+// written); this process's session directory read-write at
+// sandboxSessionDir (the CLI appends to the transcripts it resumes). Nothing
+// else of the host's home or /tmp is visible.
 
 const (
 	sandboxWorkDir    = "/work"
@@ -43,7 +46,7 @@ const (
 // sessions, which the bridge never uses.
 var sandboxHiddenDirs = []string{
 	"agents", "backups", "commands", "downloads", "file-history", "paste-cache",
-	"plugins", "projects", "session-env", "sessions", "shell-snapshots", "skills", "todos",
+	"plugins", "session-env", "sessions", "shell-snapshots", "skills", "todos",
 }
 
 // sandboxUnsetEnv are host variables that would point the CLI at host paths.
@@ -86,6 +89,9 @@ func newSandbox(instanceDir, sessionDir string) (*sandbox, error) {
 		return nil, fmt.Errorf("Claude config directory %s not found (log in with the CLI first)", s.configDir)
 	}
 
+	if err := os.MkdirAll(s.projectsDir(), 0o700); err != nil {
+		return nil, err
+	}
 	s.homeDir = filepath.Join(instanceDir, "home")
 	if err := os.Mkdir(s.homeDir, 0o700); err != nil {
 		return nil, err
@@ -124,6 +130,13 @@ func writePrivateGlobalConfig(src, dst string) error {
 		return err
 	}
 	return os.WriteFile(dst, out, 0o600)
+}
+
+// projectsDir is the host directory the sandboxed CLI sees as its projects
+// directory: inside the session directory, so the transcripts of new
+// sessions can be resumed by path like any session file.
+func (s *sandbox) projectsDir() string {
+	return filepath.Join(s.sessionDir, "projects")
 }
 
 // cliConfigDir is the config directory as the sandboxed CLI sees it.
@@ -173,7 +186,8 @@ func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
 		}
 	}
 	a = append(a,
-		"--ro-bind", s.sessionDir, sandboxSessionDir,
+		"--bind", s.projectsDir(), s.cliConfigDir()+"/projects",
+		"--bind", s.sessionDir, sandboxSessionDir,
 		"--dir", sandboxWorkDir, "--chdir", sandboxWorkDir,
 		"--setenv", "HOME", sandboxHome, "--setenv", "PWD", sandboxWorkDir,
 		"--setenv", "USER", "user", "--setenv", "LOGNAME", "user",

@@ -55,8 +55,10 @@ func TestSandboxBuildArgs(t *testing.T) {
 		{"--ro-bind", "/real/claude", sandboxCLI},
 		{"--bind", "/inst/home", sandboxHome},
 		{"--bind", config, sandboxHome + "/.claude"},
-		{"--tmpfs", sandboxHome + "/.claude/projects"},
-		{"--ro-bind", "/inst/sessions", sandboxSessionDir},
+		// The user's projects stay hidden: the CLI's projects directory is
+		// the bridge's, inside the (writable) session directory.
+		{"--bind", "/inst/sessions/projects", sandboxHome + "/.claude/projects"},
+		{"--bind", "/inst/sessions", sandboxSessionDir},
 		{"--chdir", sandboxWorkDir},
 		{"--setenv", "HOME", sandboxHome},
 		{"--unsetenv", "TMPDIR"},
