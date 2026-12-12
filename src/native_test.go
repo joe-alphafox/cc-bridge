@@ -326,8 +326,17 @@ func TestSelfCheck(t *testing.T) {
 	dir := t.TempDir()
 	help := strings.Join(requiredCLIFlags, "\n")
 	script := filepath.Join(dir, "claude")
+	// display: the CLI has the hidden --thinking-display flag and refuses
+	// an invalid value; without it, the unknown flag is ignored.
+	write2 := func(helpText string, display bool) {
+		probe := "--thinking-display) echo '9.9.9 (Claude Code)';;\n"
+		if display {
+			probe = "--thinking-display) echo \"error: option '--thinking-display <display>' argument '$2' is invalid. Allowed choices are summarized, omitted, highlights.\" >&2; exit 1;;\n"
+		}
+		os.WriteFile(script, []byte("#!/bin/sh\ncase \"$1\" in\n--version) echo '9.9.9 (Claude Code)';;\n"+probe+"--help) cat <<'H'\n"+helpText+"\nH\n;;\n*) cat \""+mustAbs(t, "testdata/models.jsonl")+"\";;\nesac\n"), 0o755)
+	}
 	write := func(helpText string) {
-		os.WriteFile(script, []byte("#!/bin/sh\ncase \"$1\" in\n--version) echo '9.9.9 (Claude Code)';;\n--help) cat <<'H'\n"+helpText+"\nH\n;;\n*) cat \""+mustAbs(t, "testdata/models.jsonl")+"\";;\nesac\n"), 0o755)
+		write2(helpText, true)
 	}
 	write(help)
 	srv := newServer(Config{CLIPath: script, WorkDir: dir})
@@ -339,6 +348,37 @@ func TestSelfCheck(t *testing.T) {
 	srv = newServer(Config{CLIPath: script, WorkDir: dir})
 	if _, err := srv.selfCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "--permission-prompt-tool") {
 		t.Errorf("missing flag not reported: %v", err)
+	}
+	write2(help, false)
+	srv = newServer(Config{CLIPath: script, WorkDir: dir})
+	if _, err := srv.selfCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "--thinking-display") {
+		t.Errorf("a CLI without --thinking-display not reported: %v", err)
+	}
+}
+
+func TestThinkingDisplay(t *testing.T) {
+	for _, c := range []struct {
+		thinking *ThinkingConfig
+		want     string
+	}{
+		{nil, ""},
+		{&ThinkingConfig{Type: "adaptive"}, ""},
+		{&ThinkingConfig{Type: "adaptive", Display: "summarized"}, "summarized"},
+		{&ThinkingConfig{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}, "omitted"},
+		{&ThinkingConfig{Type: "adaptive", Display: "updates"}, ""},
+		{&ThinkingConfig{Type: "disabled", Display: "summarized"}, ""},
+		{&ThinkingConfig{Type: "adaptive", Display: "bogus"}, ""},
+	} {
+		if got := thinkingDisplay(AnthropicRequest{Thinking: c.thinking}); got != c.want {
+			t.Errorf("thinkingDisplay(%+v) = %q, want %q", c.thinking, got, c.want)
+		}
+	}
+	args := strings.Join(buildCLIArgs(runSpec{Model: "m", ThinkingDisplay: "summarized"}), " ")
+	if !strings.Contains(args, "--thinking-display summarized") {
+		t.Errorf("args = %s", args)
+	}
+	if args := strings.Join(buildCLIArgs(runSpec{Model: "m"}), " "); strings.Contains(args, "--thinking-display") {
+		t.Errorf("no display must pass no flag: %s", args)
 	}
 }
 

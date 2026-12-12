@@ -581,6 +581,14 @@ func TestMessages_ThinkingFilteredUnlessRequested(t *testing.T) {
 	if !strings.Contains(f.calls()[1], "--effort medium") {
 		t.Errorf("thinking budget not mapped to --effort: %s", f.calls()[1])
 	}
+	if strings.Contains(f.calls()[1], "--thinking-display") {
+		t.Errorf("no display requested, none passed: %s", f.calls()[1])
+	}
+
+	decodeMessage(t, f.post(`{"model":"sonnet","thinking":{"type":"adaptive","display":"summarized"},"messages":[{"role":"user","content":"Is 391 prime?"}]}`))
+	if !strings.Contains(f.calls()[2], "--thinking-display summarized") {
+		t.Errorf("display not passed to the CLI: %s", f.calls()[2])
+	}
 }
 
 func TestMessages_MultiTurnWithImage(t *testing.T) {

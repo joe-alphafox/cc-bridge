@@ -180,7 +180,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if wantsContext1M(r.Header) {
 		primary, fallback = with1MContext(primary), with1MContext(fallback)
 	}
-	spec := runSpec{Model: primary, Effort: resolveEffort(req), MaxTokens: req.MaxTokens}
+	spec := runSpec{Model: primary, Effort: resolveEffort(req), ThinkingDisplay: thinkingDisplay(req), MaxTokens: req.MaxTokens}
 	opts := relayOptions{includeThinking: wantsThinking(req), thinkingUpdates: wantsThinkingUpdates(req)}
 
 	if webSearchTool(req.Tools) != nil {

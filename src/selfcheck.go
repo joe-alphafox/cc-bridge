@@ -39,6 +39,9 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 			missing = append(missing, f)
 		}
 	}
+	if !supportsThinkingDisplay(ctx, s.cfg.CLIPath) {
+		missing = append(missing, "--thinking-display")
+	}
 	if len(missing) > 0 {
 		return "", fmt.Errorf("Claude CLI %s lacks flags the bridge needs: %s", strings.TrimSpace(string(version)), strings.Join(missing, " "))
 	}
@@ -85,4 +88,13 @@ func (s *server) selfCheckLoop(ctx context.Context, interval time.Duration) {
 			s.runSelfCheck(ctx)
 		}
 	}
+}
+
+// supportsThinkingDisplay reports whether the CLI has --thinking-display. The
+// flag is hidden from --help, so it is given an invalid value: a CLI that
+// has it refuses the value and lists the choices, an older one ignores the
+// unknown flag and prints its version.
+func supportsThinkingDisplay(ctx context.Context, cliPath string) bool {
+	out, err := exec.CommandContext(ctx, cliPath, "--thinking-display", "ccbridge-probe", "--version").CombinedOutput()
+	return err != nil && strings.Contains(string(out), "summarized")
 }
