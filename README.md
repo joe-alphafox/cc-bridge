@@ -357,6 +357,8 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
 | `CC_BRIDGE_PARK_MAX` | `8` | Most Claude CLI processes kept waiting between an agent's tool calls (see Tool Use); `0` turns this off and every step resumes the conversation from a session file. Each waiting CLI is one Claude CLI process (memory, no concurrency slot); when the limit is reached the oldest one is stopped |
 | `CC_BRIDGE_PARK_TTL` | `10m` | How long a waiting CLI keeps waiting for the client's tool results before it is stopped (the next step then resumes from a session file) |
+| `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most Claude CLI transcripts kept for the next request of their conversation (see Extended thinking); `0` turns transcript reuse off and every request resumes from a session file written from its messages |
+| `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for the conversation's next request |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
@@ -470,7 +472,7 @@ The Claude CLI **does not expose flags** for these parameters. CC-Bridge accepts
 
 | Feature | Status | Reason |
 |---------|--------|--------|
-| Thinking text | ⚠️ Omitted | Thinking blocks are real but the CLI does not expose their text |
+| Thinking text | ⚠️ With `display` | Empty unless the request sets `thinking.display: "summarized"` |
 | Beta headers | ⚠️ `context-1m` only | `context-1m` selects the CLI's `[1m]` model; the CLI blocks other custom `anthropic-beta` headers |
 
 ---
@@ -481,14 +483,14 @@ CC-Bridge uses these CLI flags for optimal performance:
 
 | Flag | Purpose |
 |------|---------|
-| `--resume <session file>` | The conversation so far is a temporary Claude Code session: native multi-turn history, prompt cache reuse across turns |
+| `--resume <transcript>` | The conversation so far is the CLI's own transcript of the previous request, or a temporary session file written from the messages: native multi-turn history, earlier thinking kept (transcripts only), prompt cache reuse across turns |
 | `--input-format stream-json --await-initialize` | Like the Agent SDK: an initialize request (your system prompt and JSON schema) and then your new message on stdin, followed by control messages |
 | `--output-format stream-json --include-partial-messages` | Raw API stream events, relayed as they arrive |
 | `--name cc-bridge` | No extra model request to name the session |
 | `--tools ""` + `--mcp-config` (SDK server) | No built-in tools; your tools are served by the bridge itself and never run on the bridge machine |
 | `--setting-sources "" --strict-mcp-config --disable-slash-commands` (+ `--safe-mode` without tools) | Your CLAUDE.md, hooks, plugins, skills and MCP servers stay out of requests |
 | `--permission-mode dontAsk`, or `--permission-prompt-tool stdio` with tools | Nothing is ever allowed to run; tool calls go back to the client |
-| `--no-session-persistence` | Ephemeral sessions, no disk I/O |
+| `--no-session-persistence` | Only with `CC_BRIDGE_TRANSCRIPT_MAX=0`: no transcript is written |
 
 The CLI runs in an empty temporary directory, is stopped as soon as the model's message is complete (or the client disconnects), and at most `--max-concurrency` CLI processes run at once.
 
@@ -500,7 +502,7 @@ Nothing's perfect (except maybe Claude). Here's the fine print:
 
 1. **Process overhead** - a second or so of latency per request from CLI startup (a small price for freedom)
 2. **Single-user** - No multi-tenant support (it's a bridge, not a highway)
-3. **No session persistence** - Each request is independent (by design, we're stateless rebels)
+3. **Transcripts per process** - the CLI's transcript of a reply is kept in memory of one bridge process; after a restart, or behind a load balancer, the next request resumes from its messages and loses earlier thinking
 4. **Sampling parameters ignored** - Temperature, top_p, top_k use Claude defaults (the CLI doesn't expose these knobs)
 
 ---
@@ -547,7 +549,7 @@ message = client.messages.create(
 # content[-1].type == "text"
 ```
 
-With `display: "summarized"` the thinking block carries the API's summary of the thinking, as the Messages API returns it. Without it (or with `"omitted"`), `thinking` is empty and only the signature is returned. The model decides whether to think at all at lower effort levels.
+With `display: "summarized"` the thinking block carries the API's summary of the thinking, as the Messages API returns it. Without it (or with `"omitted"`), `thinking` is empty and only the signature is returned. Earlier thinking reaches the model on the next turn when the bridge resumes its own transcript of the conversation (see the User Guide). The model decides whether to think at all at lower effort levels.
 
 ---
 

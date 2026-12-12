@@ -4,6 +4,11 @@
 
 ### Added
 - `thinking.display` reaches the CLI as `--thinking-display`. With `"summarized"` a thinking block carries the API's summary of the thinking instead of an empty `thinking` field, as the Messages API returns it; `"omitted"`, `"updates"` and no display keep the empty field. The self-check requires a CLI with the flag (it is hidden from `--help`, so it is probed with an invalid value).
+- Transcript reuse: the bridge keeps the CLI's own transcript of each reply, and resumes it when the next request's history is the previous request's messages plus that reply, as Claude Code sends it (`mode=transcript` in the log, `transcripts` on `/stats`). The model then sees its earlier thinking, which the CLI drops from a session file written from the client's messages, and a new turn writes a few hundred tokens to the prompt cache instead of about 5k. Anything else falls back to the session file. `CC_BRIDGE_TRANSCRIPT_MAX` (default 64, `0` off) and `CC_BRIDGE_TRANSCRIPT_TTL` (default 1h). The CLI now runs with session persistence; in the sandbox its transcripts stay in the instance directory.
+
+### Fixed
+- The first tool step after a new user message from Claude Code was never continued by its waiting CLI: Claude Code sends the newest user message as a text block and, in the next request, as a string, and the two did not match. The step fell back to a session file and the CLI added "Continue from where you left off.".
+- Stopping a sandboxed CLI killed only bwrap; the CLI kept running until the SIGTERM that followed and then ended gracefully. It is killed at once.
 
 ## 0.12.0
 

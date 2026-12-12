@@ -21,22 +21,55 @@
 #   FAKE_CLI_CONTROL_LOG  replay the fixture interactively: at each "#WAIT"
 #                      line, read one line from stdin (a control response)
 #                      and append it here; then wait to be killed
+#   FAKE_CLI_PROJECTS  without --no-session-persistence: print an init line
+#                      with the session ID, then after the fixture write the
+#                      transcript like the CLI (the resumed file, or
+#                      <dir>/proj/<id>.jsonl for a new session): one assistant
+#                      entry per content block of the fixture's message
 model=""
 resume=""
 await=""
 mcp=""
+persist=1
 prev=""
 for a in "$@"; do
   [ "$prev" = "--model" ] && model="$a"
   [ "$prev" = "--resume" ] && resume="$a"
   [ "$a" = "--await-initialize" ] && await=1
   [ "$a" = "--mcp-config" ] && mcp=1
+  [ "$a" = "--no-session-persistence" ] && persist=""
   prev="$a"
 done
+transcript=""
+if [ -n "$persist" ] && [ -n "$FAKE_CLI_PROJECTS" ]; then
+  if [ -n "$resume" ]; then
+    sid=$(basename "$resume" .jsonl)
+    transcript="$resume"
+  else
+    sid="fake-$$-$(date +%s)"
+    mkdir -p "$FAKE_CLI_PROJECTS/proj"
+    transcript="$FAKE_CLI_PROJECTS/proj/$sid.jsonl"
+  fi
+fi
+# write_transcript appends the fixture's message to the transcript, one
+# assistant entry per content block, after a short delay (the CLI writes its
+# transcript after printing the reply).
+write_transcript() {
+  [ -n "$transcript" ] || return 0
+  sleep 0.2
+  id=$(grep -o '"id":"msg_[^"]*"' "$FAKE_CLI_FIXTURE" | head -1 | cut -d'"' -f4)
+  n=$(grep -o '"type":"content_block_start","index":[0-9]*' "$FAKE_CLI_FIXTURE" | sed 's/.*://' | sort -n | tail -1)
+  i=0
+  while [ "$i" -le "${n:-0}" ]; do
+    printf '{"type":"assistant","uuid":"u-%s-%s","sessionId":"%s","cwd":"/work","apiBlockIndex":%s,"message":{"id":"%s","role":"assistant","content":[]}}\n' "$$" "$i" "$sid" "$i" "$id" >> "$transcript"
+    i=$((i + 1))
+  done
+}
 if [ -n "$FAKE_CLI_LOG" ]; then
   printf '%s' "$*" | tr '\n' ' ' >> "$FAKE_CLI_LOG"
   printf '\n' >> "$FAKE_CLI_LOG"
 fi
+[ -n "$transcript" ] && printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
 if [ -n "$await" ]; then
   # A model run: stdin starts with the initialize request, then the user
   # message unless the session file's last message is to be answered. Stdin
@@ -86,5 +119,6 @@ if [ -n "$FAKE_CLI_CONTROL_LOG" ]; then
   exec sleep 30
 fi
 cat "$FAKE_CLI_FIXTURE"
+write_transcript
 [ -n "$FAKE_CLI_HANG" ] && exec sleep 30
 exit 0

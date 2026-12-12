@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -110,6 +111,9 @@ func main() {
 		Sandbox:        sb,
 		ParkMax:        getEnvInt("CC_BRIDGE_PARK_MAX", 8),
 		ParkTTL:        getEnvDuration("CC_BRIDGE_PARK_TTL", 10*time.Minute),
+		TranscriptMax:  getEnvInt("CC_BRIDGE_TRANSCRIPT_MAX", 64),
+		TranscriptTTL:  getEnvDuration("CC_BRIDGE_TRANSCRIPT_TTL", time.Hour),
+		ProjectsDir:    cliProjectsDir(sb),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
@@ -141,6 +145,7 @@ func main() {
 			log.Printf("Could not gracefully shutdown: %v", err)
 		}
 		srv.parks.closeAll()
+		srv.transcripts.closeAll()
 		close(done)
 	}()
 
@@ -150,6 +155,11 @@ func main() {
 		log.Printf("Parking: up to %d CLIs wait %v for client tool results", srv.cfg.ParkMax, srv.parks.ttl)
 	} else {
 		log.Printf("Parking: off")
+	}
+	if srv.transcripts.enabled() {
+		log.Printf("Transcript reuse: up to %d CLI transcripts kept %v for the next request", srv.cfg.TranscriptMax, srv.transcripts.ttl)
+	} else {
+		log.Printf("Transcript reuse: off")
 	}
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -251,4 +261,21 @@ func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// cliProjectsDir is the host directory where the CLI starts the transcript
+// of a new session: in the sandbox, a directory of the bridge; otherwise the
+// projects directory of the Claude config directory.
+func cliProjectsDir(sb *sandbox) string {
+	if sb != nil {
+		return sb.projectsDir()
+	}
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return filepath.Join(dir, "projects")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "projects")
 }

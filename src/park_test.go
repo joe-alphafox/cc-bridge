@@ -305,6 +305,9 @@ func TestParkKey(t *testing.T) {
 	if parkKey(spec, relayOptions{}, msgs(true)) != base {
 		t.Error("cache_control must not change the key")
 	}
+	if parkKey(spec, relayOptions{}, []Message{{Role: "user", Content: "hi"}}) != base {
+		t.Error("a string must have the key of its text block (Claude Code sends both)")
+	}
 	other := spec
 	other.System = "changed"
 	if parkKey(other, relayOptions{}, msgs(false)) == base {

@@ -40,11 +40,14 @@ type relay struct {
 	kind  map[int]string // downstream index -> "text", "thinking", "redacted", "structured"
 	next  int
 
-	messageID  string
-	model      string
-	startUsage Usage
-	cur        Usage // usage of the current upstream message
-	total      Usage // usage of all completed upstream messages
+	messageID string
+	// upstreamBlocks counts the upstream message's content blocks, internal
+	// ones included (the CLI writes one transcript entry per block).
+	upstreamBlocks int
+	model          string
+	startUsage     Usage
+	cur            Usage // usage of the current upstream message
+	total          Usage // usage of all completed upstream messages
 
 	stopReason    string
 	stopSequence  *string
@@ -80,7 +83,7 @@ func newRelay(sink eventSink, opts relayOptions) *relay {
 func (r *relay) reset(sink eventSink) {
 	r.sink = sink
 	r.started, r.finished, r.hasBlock = false, false, false
-	r.index, r.kind, r.next = map[int]int{}, map[int]string{}, 0
+	r.index, r.kind, r.next, r.upstreamBlocks = map[int]int{}, map[int]string{}, 0, 0
 	r.stopReason, r.stopSequence, r.stopDetails, r.sawStructure, r.sawClientTool = "", nil, nil, false, false
 	r.clientCalls = nil
 }
@@ -141,6 +144,9 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 		}
 
 	case "content_block_start":
+		if ev.Index+1 > r.upstreamBlocks {
+			r.upstreamBlocks = ev.Index + 1
+		}
 		block, kind := r.translateBlockStart(ev.ContentBlock)
 		if block == nil {
 			return false, r.keepAlive()

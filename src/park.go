@@ -126,6 +126,22 @@ func (pp *parkPool) take(calls []string, key string) *parkedRun {
 	return run
 }
 
+// cancel stops the run waiting for calls, if any (its transcript is resumed
+// instead).
+func (pp *parkPool) cancel(calls string) {
+	pp.mu.Lock()
+	run := pp.runs[calls]
+	if run != nil {
+		delete(pp.runs, calls)
+		run.timer.Stop()
+	}
+	pp.mu.Unlock()
+	if run != nil {
+		debugLog("Stopping parked CLI for %s: its transcript is resumed", calls)
+		run.p.stop()
+	}
+}
+
 // closeAll stops every parked run (shutdown).
 func (pp *parkPool) closeAll() {
 	if pp == nil {
@@ -166,11 +182,17 @@ func (pp *parkPool) stats() parkStats {
 // follow-up request may continue a parked run only if everything the CLI was
 // started with is unchanged and its history up to the tool calls is the
 // conversation the run answered. cache_control is ignored (it moves every
-// turn).
+// turn), and so is the form of a text-only message: Claude Code sends the
+// latest user message as a text block carrying cache_control, and the same
+// message as a string in the next request.
 func parkKey(spec runSpec, opts relayOptions, messages []Message) string {
 	norm := make([]interface{}, len(messages))
 	for i, m := range messages {
-		norm[i] = []interface{}{m.Role, withoutKey(m.Content, "cache_control")}
+		content := m.Content
+		if s, ok := content.(string); ok {
+			content = []interface{}{map[string]interface{}{"type": "text", "text": s}}
+		}
+		norm[i] = []interface{}{m.Role, withoutKey(content, "cache_control")}
 	}
 	data, _ := json.Marshal(map[string]interface{}{
 		"model": spec.Model, "effort": spec.Effort, "max_tokens": spec.MaxTokens, "system": spec.System,
