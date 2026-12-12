@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 ### Added
 - `thinking.display` reaches the CLI as `--thinking-display`. With `"summarized"` a thinking block carries the API's summary of the thinking instead of an empty `thinking` field, as the Messages API returns it; `"omitted"`, `"updates"` and no display keep the empty field. The self-check requires a CLI with the flag (it is hidden from `--help`, so it is probed with an invalid value).
