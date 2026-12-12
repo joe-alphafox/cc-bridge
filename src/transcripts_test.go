@@ -142,10 +142,9 @@ func TestTranscriptReuse_AppendsToolResults(t *testing.T) {
 }
 
 func TestTranscriptReuse_UnwrittenTranscriptIsNotKept(t *testing.T) {
-	old := transcriptFlushTimeout
-	transcriptFlushTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { transcriptFlushTimeout = old })
-	f := newFakeCLI(t, "text.jsonl", func(c *Config) { c.TranscriptMax, c.ProjectsDir = 8, t.TempDir() })
+	f := newFakeCLI(t, "text.jsonl", func(c *Config) {
+		c.TranscriptMax, c.ProjectsDir, c.TranscriptFlush = 8, t.TempDir(), 300*time.Millisecond
+	})
 	decodeMessage(t, f.post(`{"model":"haiku","messages":[{"role":"user","content":"hi"}]}`))
 	deadline := time.Now().Add(3 * time.Second)
 	for f.server.transcripts.stats().Unflushed < 1 {
@@ -219,5 +218,68 @@ func TestAppendToolResults_RefusesAnAnsweredCall(t *testing.T) {
 	}
 	if err := appendToolResults(path, result); err == nil {
 		t.Error("a call the CLI answered itself must not be answered again")
+	}
+}
+
+func TestReplyScan_ReadsWhatWasAppended(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	entry := func(index int) string {
+		return `{"type":"assistant","uuid":"a","apiBlockIndex":` + string(rune('0'+index)) + `,"message":{"id":"msg_1","role":"assistant"}}` + "\n"
+	}
+	// An entry of the same message before the run's offset is not the reply
+	// (it proves the scan starts at the offset).
+	before := `{"type":"user","uuid":"u","message":{"role":"user","content":"hi"}}` + "\n" + entry(1)
+	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan := newReplyScan(path, int64(len(before)), "msg_1")
+	if scan.poll(2) {
+		t.Fatal("entries before the offset must not count")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	second := entry(1)
+	f.WriteString(entry(0) + second[:20]) // the CLI is still writing the second entry
+	if scan.poll(2) {
+		t.Fatal("an incomplete line must not count")
+	}
+	f.WriteString(second[20:])
+	if !scan.poll(2) {
+		t.Fatalf("both blocks written: %+v", scan)
+	}
+	if scan.seen != 2 {
+		t.Errorf("seen = %d: the completed line was counted twice or not at all", scan.seen)
+	}
+}
+
+func TestReplyScan_RewrittenFileIsReadAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 100)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan := newReplyScan(path, 101, "msg_1")
+	reply := `{"type":"assistant","uuid":"a","apiBlockIndex":0,"message":{"id":"msg_1"}}` + "\n"
+	if err := os.WriteFile(path, []byte(reply), 0o600); err != nil { // shorter than the offset
+		t.Fatal(err)
+	}
+	if !scan.poll(1) {
+		t.Error("a file shorter than the offset must be read from its start")
+	}
+}
+
+func TestReplyScan_OffsetInsideALine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	// The size before the run can fall inside a line the CLI was writing
+	// then; the rest of that line is not an entry of the reply.
+	content := `{"type":"last-prompt","msg":"msg_1 mentioned"}` + "\n" +
+		`{"type":"assistant","uuid":"a","apiBlockIndex":0,"message":{"id":"msg_1"}}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !newReplyScan(path, 10, "msg_1").poll(1) {
+		t.Error("the reply after a partial first line must be found")
 	}
 }

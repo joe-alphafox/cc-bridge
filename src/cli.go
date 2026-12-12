@@ -40,7 +40,10 @@ type Config struct {
 	ParkTTL        time.Duration // how long a parked CLI waits for the tool results
 	TranscriptMax  int           // most CLI transcripts kept for reuse (0: reuse off, no session persistence)
 	TranscriptTTL  time.Duration // how long a transcript is kept for the conversation's next request
-	ProjectsDir    string        // host directory where the CLI starts the transcripts of new sessions
+	// TranscriptFlush bounds the wait for the CLI to write a reply to its
+	// transcript (0: defaultTranscriptFlush; tests shorten it).
+	TranscriptFlush time.Duration
+	ProjectsDir     string // host directory where the CLI starts the transcripts of new sessions
 }
 
 // cliWorkDir is the CLI's working directory as the CLI sees it.
