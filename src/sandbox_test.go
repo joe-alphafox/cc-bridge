@@ -302,9 +302,9 @@ func TestSandboxNativeRequest(t *testing.T) {
 	if n != 2 {
 		t.Errorf("session file has %d entries, want the 2 history messages", n)
 	}
-	if stdin, _ := os.ReadFile(filepath.Join(home, "stdin.jsonl")); !strings.Contains(string(stdin), "Relay note") ||
-		!strings.Contains(string(stdin), "working directory "+sandboxWorkDir) || !strings.Contains(string(stdin), "Say hi") {
-		t.Errorf("new message / host note on stdin = %s", stdin)
+	if stdin, _ := os.ReadFile(filepath.Join(home, "stdin.jsonl")); strings.Contains(string(stdin), "Relay note") ||
+		!strings.Contains(string(stdin), "Say hi") {
+		t.Errorf("new message on stdin, without a note = %s", stdin)
 	}
 }
 

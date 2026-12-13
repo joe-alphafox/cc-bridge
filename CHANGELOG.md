@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The relay notice at the end of the system prompt now says which workspace is the user's: the one the client's instructions describe, for paths, commands and questions about the user's environment. The CLI's own environment section, scratchpad and account email are described as the bridge host's. User messages no longer end with a relay note repeating this; only tool results the CLI answers as an interrupted turn keep the note that explains its "Continue from where you left off." line. Tested with Claude Code's environment section on opus, 5 runs per case: first tool calls used the client's paths and questions about the working directory and OS were answered from the client's environment, as with the per-message note, and the model no longer mentioned the bridge when asked for the account email (2 of 5 before). Dropping the per-message note without changing the notice put `/work` into every first tool call.
+
 ## 0.13.1
 
 ### Changed

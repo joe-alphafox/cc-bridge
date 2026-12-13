@@ -294,8 +294,8 @@ func TestMessages_NonStreamingText(t *testing.T) {
 	if len(roles) != 1 || roles[0] != "user" || contents[0][0].(map[string]interface{})["text"] != "Say hi" {
 		t.Errorf("session = %v %v", roles, contents)
 	}
-	if note, _ := contents[0][len(contents[0])-1].(map[string]interface{})["text"].(string); !strings.Contains(note, "Relay note") {
-		t.Errorf("final user message must end with the host note: %v", contents[0])
+	if len(contents[0]) != 1 {
+		t.Errorf("a user message without tool results gets no note: %v", contents[0])
 	}
 	env, _ := os.ReadFile(f.envAll)
 	if !strings.Contains(string(env), "ENABLE_TOOL_SEARCH=false") {
@@ -601,7 +601,7 @@ func TestMessages_MultiTurnWithImage(t *testing.T) {
 	decodeMessage(t, f.post(body))
 
 	roles, contents := f.sessionContent()
-	if strings.Join(roles, ",") != "user,assistant,user" || len(contents[2]) != 3 {
+	if strings.Join(roles, ",") != "user,assistant,user" || len(contents[2]) != 2 {
 		t.Fatalf("session = %v %v", roles, contents)
 	}
 	if contents[0][0].(map[string]interface{})["text"] != "Remember the number 7." || contents[1][0].(map[string]interface{})["text"] != "OK." {
