@@ -6,9 +6,10 @@ import (
 	"testing"
 )
 
-// The note explains the CLI's "Continue from where you left off." line only
-// when the last message carries tool results (the only case the CLI adds it).
-func TestHostNoteContinueLine(t *testing.T) {
+// Only tool results the CLI answers as an interrupted turn get a note, and it
+// explains the CLI's "Continue from where you left off." line; which environment
+// is the user's is said once, in the relay notice.
+func TestContinueNoteOnlyAfterToolResults(t *testing.T) {
 	const line = "Continue from where you left off."
 	for _, c := range []struct {
 		name    string
@@ -27,8 +28,11 @@ func TestHostNoteContinueLine(t *testing.T) {
 		if got := strings.Contains(string(data), line); got != c.want {
 			t.Errorf("%s: note mentions the continue line = %v, want %v", c.name, got, c.want)
 		}
-		if !strings.Contains(string(data), "Relay note") {
-			t.Errorf("%s: no relay note", c.name)
+		if got := strings.Contains(string(data), "Relay note"); got != c.want {
+			t.Errorf("%s: relay note present = %v, want %v", c.name, got, c.want)
+		}
+		if strings.Contains(string(data), "bridge host") {
+			t.Errorf("%s: the session file repeats the environment rule of the relay notice", c.name)
 		}
 	}
 }

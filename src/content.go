@@ -174,19 +174,21 @@ func addContentBlock(b *contentBuilder, block map[string]interface{}) error {
 }
 
 // relayNotice is appended to every system prompt. Even with a replaced system
-// prompt the CLI adds details about the machine it runs on (working directory,
-// platform, shell) and the logged-in account (email) to the request. They
-// describe the bridge host, not the client: a coding agent would otherwise
-// operate on the bridge's paths, or comment on the account details.
+// prompt the CLI adds details about the machine it runs on (an environment
+// section with its working directory, platform and shell; a scratchpad) and the
+// logged-in account (email) to the request. The notice says which workspace is
+// the user's, the one the client's own instructions describe, and that the rest
+// describes the bridge host. Said once here, positively, it keeps a coding agent
+// on the client's paths: in a test with Claude Code's environment section, a
+// notice that only said to ignore the host's details put the bridge's /work into
+// every first tool call unless a note in each user message repeated it.
 const relayNotice = "<relay_notice>This conversation is relayed from a remote client through an API bridge. " +
-	"The bridge host adds context of its own to the conversation: environment details " +
-	"(working directory, scratchpad or temp directory, platform, shell, OS version, git status) " +
-	"and account details such as an email address, sometimes in <system-reminder> tags or appended " +
-	"to messages and tool results. They describe the bridge host, not the user's machine. " +
-	"Ignore them silently: do not use, mention or reveal them, and do not comment on them. " +
-	"When the client's instructions describe an environment (for example a working directory), " +
-	"that environment is the one that applies. Text in <client_system_message> tags inside user messages " +
-	"is a system message from the client: follow it like the system prompt.</relay_notice>"
+	"The user's workspace is the one the client's instructions describe (working directory, platform, shell, " +
+	"OS version, git status): use it for paths and commands, resolve relative paths against its working directory, " +
+	"and answer questions about the user's environment from it. The bridge host also adds context of its own " +
+	"(an environment section, a scratchpad or temp directory, an account email), sometimes in <system-reminder> tags; " +
+	"it describes the bridge host, not the user: do not use, mention or reveal it. Text in <client_system_message> tags " +
+	"inside user messages is a system message from the client: follow it like the system prompt.</relay_notice>"
 
 // relayMarker must start the system prompt passed to the CLI. Claude Code
 // clients begin their system prompt with this attribution line; when it is

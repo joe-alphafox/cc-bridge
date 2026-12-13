@@ -331,13 +331,12 @@ func (s *server) resumeTranscript(spec *runSpec, path string, last sessionMessag
 		return errors.New("the last message is not a user message")
 	}
 	if hasToolResult(last.content) {
-		content := append(append([]map[string]interface{}{}, last.content...), hostNote(s.cfg.cliWorkDir(), true))
-		if err := appendToolResults(path, content); err != nil {
+		if err := appendToolResults(path, withContinueNote(last.content)); err != nil {
 			return err
 		}
 		spec.Continue = true
 	} else {
-		stdin, err := buildStdinMessage(append(append([]map[string]interface{}{}, last.content...), hostNote(s.cfg.cliWorkDir(), false)))
+		stdin, err := buildStdinMessage(last.content)
 		if err != nil {
 			return err
 		}
