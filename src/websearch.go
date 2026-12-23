@@ -55,7 +55,8 @@ func (s *server) handleWebSearch(w http.ResponseWriter, r *http.Request, req Ant
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	path, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs)
+	// No cache marker: the search is a second API call in the same CLI.
+	path, _, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs, nil)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 		return

@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.13.2
+## 0.13.3
+
+### Fixed
+- Claude Code's auto-mode permission check rewrote the whole conversation to the prompt cache on every tool call. It sends one request per tool call, each with the conversation so far as a single user message that only grows. The CLI's cache breakpoint sat after the bridge's host note and the CLI's environment section, so no entry was ever a prefix of the next request, and only the system prompt was read. On the fleet these requests read about half of their prompt from the cache, against over 90% for the conversations they check. The bridge now puts a breakpoint on the last block the client sent when the conversation is a single user message and the CLI makes one API call for it (no client tools, no structured output, no web search); the next request reads everything up to it. Measured with a classifier-shaped series: 26k tokens read and about 850 written per request, against 13k read and 13k written. The breakpoint is removed from the CLI's kept transcript before a later request resumes it, since that request already carries the four breakpoints the API allows.
 
 ### Fixed
 - A request could hang without any response, and every retry of the same conversation with it, until the client started a new session. When the last message began with the result of a client tool named `SendUserFile`, `SendUserMessage` or `Brief` and was answered from a session file or a kept transcript (Claude's desktop app adds a reminder after the result, so its waiting CLI is not used), the CLI took the turn as finished, sent nothing to the API and waited forever. These tools are now offered to the CLI under another name (`SendUserFile_`, ...) and mapped back, as `ToolSearch` already was.

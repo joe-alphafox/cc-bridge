@@ -300,12 +300,19 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if spec.Resume == "" {
-		path, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs)
+		// The cache marker may only reach a single API call: client tools
+		// (parking) and structured output can make the CLI call again.
+		var marker map[string]interface{}
+		if tools == nil && !opts.schemaMode {
+			marker = clientPrefixMarker(s.cfg.CacheTTL)
+		}
+		path, marked, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs, marker)
 		if err != nil {
 			writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 			return
 		}
 		if tr != nil {
+			tr.marked = marked
 			tr.path = path // the CLI's transcript of this run
 		} else if path != "" {
 			defer os.Remove(path)
@@ -779,7 +786,7 @@ func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *colle
 	key := conversationKey(t.model, t.nativeTools, append(append([]Message{}, t.messages...), msg))
 	t.handOver()
 	e := s.transcripts.add(key, parkCalls)
-	path, size, sessionID, msgID, blocks := t.path, t.size, p.sessionID, rl.messageID, rl.upstreamBlocks
+	path, size, sessionID, msgID, blocks, marked := t.path, t.size, p.sessionID, rl.messageID, rl.upstreamBlocks, t.marked
 	flush := s.cfg.TranscriptFlush
 	if flush <= 0 {
 		flush = defaultTranscriptFlush
@@ -792,6 +799,17 @@ func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *colle
 			}
 			if !ok {
 				debugLog("Transcript of session %s does not hold reply %s, not kept", sessionID, msgID)
+			}
+			// The marker would be a fifth breakpoint once the conversation
+			// has an assistant message. A marked run is never parked, so the
+			// CLI has stopped writing; a parked one would still use it.
+			if ok && marked {
+				if !stop {
+					ok = false
+				} else if err := unmarkTranscript(got); err != nil {
+					log.Printf("Transcript %s not kept: removing the cache marker failed: %v", filepath.Base(got), err)
+					ok = false
+				}
 			}
 			s.transcripts.resolve(e, got, ok)
 		}()

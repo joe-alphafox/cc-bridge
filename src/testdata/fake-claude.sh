@@ -53,10 +53,12 @@ if [ -n "$persist" ] && [ -n "$FAKE_CLI_PROJECTS" ]; then
 fi
 # write_transcript appends the fixture's message to the transcript, one
 # assistant entry per content block, after a short delay (the CLI writes its
-# transcript after printing the reply).
+# transcript after printing the reply). With FAKE_CLI_RECORD_USER, the user
+# message read from stdin is recorded first, as it was sent, as the CLI does.
 write_transcript() {
   [ -n "$transcript" ] || return 0
   sleep 0.2
+  [ -n "$FAKE_CLI_RECORD_USER" ] && [ -n "$msg" ] && printf '%s\n' "$msg" >> "$transcript"
   id=$(grep -o '"id":"msg_[^"]*"' "$FAKE_CLI_FIXTURE" | head -1 | cut -d'"' -f4)
   n=$(grep -o '"type":"content_block_start","index":[0-9]*' "$FAKE_CLI_FIXTURE" | sed 's/.*://' | sort -n | tail -1)
   i=0
