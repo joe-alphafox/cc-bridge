@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -637,6 +640,87 @@ func TestMessages_CLIFailure(t *testing.T) {
 	resp = f.post(`{"model":"haiku","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if resp.StatusCode != http.StatusInternalServerError || resp.Header.Get("Content-Type") != "application/json" {
 		t.Errorf("streaming error before output should be a plain HTTP error, got %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
+func silenceLimit(d time.Duration) func(*Config) {
+	return func(c *Config) { c.SilenceTimeout = d }
+}
+
+// A CLI that starts, sends no request and waits must not hold the client.
+func TestMessages_SilentCLIIsKilled(t *testing.T) {
+	const question = `"model":"haiku","messages":[{"role":"user","content":"hi"}]`
+	for name, body := range map[string]string{
+		"plain":      `{` + question + `}`,
+		"stream":     `{"stream":true,` + question + `}`,
+		"web search": `{` + question + `,"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeCLI(t, "text.jsonl", silenceLimit(500*time.Millisecond))
+			fixture := filepath.Join(t.TempDir(), "init.jsonl")
+			os.WriteFile(fixture, []byte(`{"type":"system","subtype":"init","model":"claude-haiku-5-5"}`+"\n"), 0o600)
+			t.Setenv("FAKE_CLI_FIXTURE", fixture)
+			t.Setenv("FAKE_CLI_HANG", "1") // for 30 s
+			start := time.Now()
+			resp := f.post(body)
+			data, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(data), `"timeout_error"`) {
+				t.Errorf("status = %d, body = %s", resp.StatusCode, data)
+			}
+			if d := time.Since(start); d > 10*time.Second {
+				t.Errorf("answered after %s", d)
+			}
+		})
+	}
+}
+
+// A reply that has started may pause for longer than the limit.
+func TestMessages_StartedReplyMayPause(t *testing.T) {
+	f := newFakeCLI(t, "text.jsonl", silenceLimit(500*time.Millisecond))
+	fixture := filepath.Join(t.TempDir(), "started.jsonl")
+	os.WriteFile(fixture, []byte(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5","usage":{"input_tokens":3}}}}`+"\n"), 0o600)
+	t.Setenv("FAKE_CLI_FIXTURE", fixture)
+	t.Setenv("FAKE_CLI_HANG", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, f.srv.URL+"/v1/messages", strings.NewReader(`{"model":"haiku","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(string(data), "message_start") {
+		t.Errorf("the stream ended before the client gave up: err = %v, body = %s", err, data)
+	}
+}
+
+// Output such as the CLI's API retries extends the wait.
+func TestWatchSilence_OutputExtendsTheWait(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &cliProcess{cmd: cmd}
+	watch := p.watchSilence(time.Second)
+	defer watch.stop()
+	for i := 0; i < 15; i++ {
+		time.Sleep(100 * time.Millisecond)
+		watch.observe(cliLine{Type: "system", Subtype: "api_retry"})
+	}
+	if p.silent.Load() {
+		t.Fatal("killed while it was printing")
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatal("not killed after going silent")
+	}
+	if !p.silent.Load() {
+		t.Error("the kill was not recorded")
 	}
 }
 

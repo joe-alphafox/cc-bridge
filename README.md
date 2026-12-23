@@ -351,6 +351,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_TOOL_MODE` | `native` | `native` (client tools as real tools) or `emulate` (prompt-based tool emulation for every request) |
 | `CC_BRIDGE_MODELS_TTL` | `10m` | Cache lifetime of the `/v1/models` list |
 | `CC_BRIDGE_QUEUE_TIMEOUT` | `60s` | Longest wait for a free CLI slot; then `529 overloaded_error` (clients retry) |
+| `CC_BRIDGE_SILENCE_TIMEOUT` | `2m` | Longest a CLI may print nothing before its reply starts; then it is killed and the request gets `504 timeout_error` (`0`: no limit) |
 | `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | How often the self-check runs (`0`: only at startup); `/health` returns 503 while it fails |
 | `CC_BRIDGE_CACHE_TTL` | `1h` | Prompt cache lifetime the CLI requests: `1h` (survives breaks up to an hour), `5m`, or `auto` (the CLI decides) |
 | `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL` |

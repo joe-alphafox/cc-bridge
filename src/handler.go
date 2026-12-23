@@ -640,6 +640,8 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 		return false, false, nil
 	}
 
+	watch := p.watchSilence(s.cfg.SilenceTimeout)
+	defer watch.stop()
 	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()
@@ -649,6 +651,7 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 		if err != nil {
 			return emitted(), newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
 		}
+		watch.observe(line)
 		s.usage.observe(line, &errKind)
 		if line.Type == "stream_event" || line.Type == "result" {
 			p.progress++

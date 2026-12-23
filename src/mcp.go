@@ -88,11 +88,19 @@ var clientToolMeta = map[string]interface{}{"anthropic/maxResultSizeChars": 1000
 // toolUseIDMetaKey carries the tool_use ID in the CLI's tools/call requests.
 const toolUseIDMetaKey = "claudecode/toolUseId"
 
-// renamedTools are client tool names the CLI handles itself: a client tool
+// renamedTools are client tool names the CLI handles itself. A client tool
 // called ToolSearch (Claude Code's deferred-tool loader) would be dropped
-// from the API request. Such tools are offered under another name, which is
+// from the API request. SendUserFile, SendUserMessage and Brief end the turn
+// in the CLI: resuming a conversation whose last message starts with the
+// result of one of them, it finds nothing left to answer, sends no request
+// and waits forever. Such tools are offered under another name, which is
 // mapped back in history and responses.
-var renamedTools = map[string]string{"ToolSearch": "ToolSearch_"}
+var renamedTools = map[string]string{
+	"ToolSearch":      "ToolSearch_",
+	"SendUserFile":    "SendUserFile_",
+	"SendUserMessage": "SendUserMessage_",
+	"Brief":           "Brief_",
+}
 
 // cliToolName is the name the model sees for a client tool.
 func cliToolName(name string) string {

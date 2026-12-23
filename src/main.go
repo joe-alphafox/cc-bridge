@@ -105,6 +105,7 @@ func main() {
 		SessionDir:     sessionDir,
 		ToolMode:       getEnvOrDefault("CC_BRIDGE_TOOL_MODE", "native"),
 		QueueTimeout:   getEnvDuration("CC_BRIDGE_QUEUE_TIMEOUT", 60*time.Second),
+		SilenceTimeout: getEnvDuration("CC_BRIDGE_SILENCE_TIMEOUT", 2*time.Minute),
 		EnvKeep:        strings.Split(os.Getenv("CC_BRIDGE_CLI_ENV_KEEP"), ","),
 		CacheTTL:       cacheTTL(getEnvOrDefault("CC_BRIDGE_CACHE_TTL", "1h")),
 		Trace:          os.Getenv("CC_BRIDGE_TRACE") == "true",

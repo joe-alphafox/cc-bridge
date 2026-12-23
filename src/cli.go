@@ -32,6 +32,7 @@ type Config struct {
 	SessionDir     string        // where per-request session files are written
 	ToolMode       string        // "native" (default) or "emulate"
 	QueueTimeout   time.Duration // longest wait for a free CLI slot before 529 overloaded_error
+	SilenceTimeout time.Duration // longest silence of a CLI before the API's reply starts (0: no limit)
 	EnvKeep        []string      // extra variable names passed to the CLI despite cliBaseEnv
 	CacheTTL       string        // prompt cache lifetime for the CLI: "1h", "5m" or "auto" (the CLI decides)
 	Trace          bool          // log each request's structure (hashes only)
@@ -450,6 +451,8 @@ type cliProcess struct {
 	results map[string]map[string]interface{}
 
 	progress int // stream events and results relayed so far
+
+	silent atomic.Bool // killed by watchSilence
 }
 
 // startCLI launches the CLI for spec. The process is not tied to a request
@@ -649,9 +652,55 @@ func (p *cliProcess) wait() error {
 	return p.waitErr
 }
 
+// silenceWatch kills a CLI that prints nothing before the API's reply starts.
+type silenceWatch struct {
+	timer *time.Timer // nil: no limit
+	limit time.Duration
+}
+
+// watchSilence starts the watch. A CLI that finds nothing to answer sends no
+// request and waits for input forever, and the client would wait with it. Once
+// the reply has started the API keeps the stream alive, and the CLI times out
+// a stalled one itself.
+func (p *cliProcess) watchSilence(limit time.Duration) *silenceWatch {
+	w := &silenceWatch{limit: limit}
+	if limit > 0 {
+		w.timer = time.AfterFunc(limit, func() {
+			p.silent.Store(true)
+			log.Printf("Claude CLI printed nothing for %s before a reply started, killing it", limit)
+			p.kill()
+		})
+	}
+	return w
+}
+
+// observe restarts the wait at a line of output (e.g. the CLI retrying an API
+// call) and ends the watch at the first stream event.
+func (w *silenceWatch) observe(line cliLine) {
+	if w.timer != nil && w.timer.Stop() && line.Type != "stream_event" {
+		w.timer.Reset(w.limit)
+	}
+}
+
+func (w *silenceWatch) stop() {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+}
+
 // stop terminates the CLI if it is still running and reaps it. The CLI is
 // killed outright: a graceful exit could still send background requests.
 func (p *cliProcess) stop() {
+	p.kill()
+	p.cancel()
+	if p.stdin != nil {
+		p.stdin.Close()
+	}
+	p.wait()
+}
+
+// kill sends SIGKILL to the CLI, without reaping it.
+func (p *cliProcess) kill() {
 	// Kill the CLI itself first: killing bwrap leaves it running, and the
 	// SIGTERM of cancel lets it end the turn gracefully, which writes an
 	// aborted tool result for a pending permission request to its transcript.
@@ -667,16 +716,14 @@ func (p *cliProcess) stop() {
 	if p.cmd.Process != nil {
 		p.cmd.Process.Kill()
 	}
-	p.cancel()
-	if p.stdin != nil {
-		p.stdin.Close()
-	}
-	p.wait()
 }
 
 // exitError describes why the CLI ended without a usable result.
 func (p *cliProcess) exitError() *apiError {
 	err := p.wait()
+	if p.silent.Load() {
+		return newAPIError(504, "timeout_error", "Claude CLI did not start a reply in time")
+	}
 	if errors.Is(p.ctx.Err(), context.DeadlineExceeded) {
 		return newAPIError(504, "timeout_error", "Claude CLI timed out")
 	}
