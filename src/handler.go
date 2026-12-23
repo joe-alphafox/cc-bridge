@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -145,7 +146,21 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AnthropicRequest
-	body := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var body io.Reader = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var raw []byte
+	if s.cfg.Trace {
+		var err error
+		if raw, err = io.ReadAll(body); err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				writeErrorResponse(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body too large")
+				return
+			}
+			writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", "Reading body: "+err.Error())
+			return
+		}
+		body = bytes.NewReader(raw)
+	}
 	if err := json.NewDecoder(body).Decode(&req); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -174,6 +189,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	system := strings.TrimSpace(strings.Join(append([]string{req.SystemText()}, systemMessages...), "\n\n"))
 	if s.cfg.Trace {
 		s.traceRequest(r, req, messages, withRelayNotice(system), countRole(req.Messages, "system"))
+		traceShape(r, raw)
 	}
 	primary, fallback := resolveModel(req.Model, s.cfg.ModelMode)
 	if primary == "" {
@@ -310,6 +326,9 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeErrorResponse(w, http.StatusInternalServerError, "api_error", "writing session file: "+err.Error())
 			return
+		}
+		if s.cfg.Trace {
+			traceMarker(r, marked, tools != nil, opts.schemaMode, marker == nil, msgs)
 		}
 		if tr != nil {
 			tr.marked = marked
