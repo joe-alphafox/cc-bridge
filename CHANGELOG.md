@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.2
+
+### Fixed
+- A request could hang without any response, and every retry of the same conversation with it, until the client started a new session. When the last message began with the result of a client tool named `SendUserFile`, `SendUserMessage` or `Brief` and was answered from a session file or a kept transcript (Claude's desktop app adds a reminder after the result, so its waiting CLI is not used), the CLI took the turn as finished, sent nothing to the API and waited forever. These tools are now offered to the CLI under another name (`SendUserFile_`, ...) and mapped back, as `ToolSearch` already was.
+
+### Added
+- `CC_BRIDGE_SILENCE_TIMEOUT` (default `2m`, `0` off): a CLI that prints nothing before its reply starts is killed and the request gets `504 timeout_error`, so that a relay can fail over and the client can retry.
+
 ## 0.13.1
 
 ### Changed

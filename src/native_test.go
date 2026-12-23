@@ -303,22 +303,54 @@ func TestClientMCPTools(t *testing.T) {
 	}
 }
 
+// cliOwnTools are the client tool names the CLI would act on itself.
+var cliOwnTools = []string{"ToolSearch", "SendUserFile", "SendUserMessage", "Brief"}
+
 func TestMessages_RenamedToolMapsBack(t *testing.T) {
-	f := newFakeCLI(t, "text.jsonl")
-	fixture := filepath.Join(t.TempDir(), "ts.jsonl")
-	os.WriteFile(fixture, []byte(strings.Join([]string{
-		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5","usage":{"input_tokens":3}}}}`,
-		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01TS","name":"ToolSearch_","input":{}}}}`,
-		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"select:WebSearch\"}"}}}`,
-		`{"type":"stream_event","event":{"type":"content_block_stop","index":0}}`,
-		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}}`,
-		`{"type":"stream_event","event":{"type":"message_stop"}}`,
-	}, "\n")+"\n"), 0o600)
-	t.Setenv("FAKE_CLI_FIXTURE", fixture)
-	msg := decodeMessage(t, f.post(`{"model":"sonnet","messages":[{"role":"user","content":"search the web"}],
-		"tools":[{"name":"ToolSearch","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}]}`))
-	if msg.StopReason != "tool_use" || len(msg.Content) != 1 || msg.Content[0].Name != "ToolSearch" || msg.Content[0].ID != "toolu_01TS" {
-		t.Errorf("response = %+v", msg)
+	for _, name := range cliOwnTools {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeCLI(t, "text.jsonl")
+			fixture := filepath.Join(t.TempDir(), "ts.jsonl")
+			os.WriteFile(fixture, []byte(strings.Join([]string{
+				`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5","usage":{"input_tokens":3}}}}`,
+				`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01TS","name":"` + name + `_","input":{}}}}`,
+				`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"select:WebSearch\"}"}}}`,
+				`{"type":"stream_event","event":{"type":"content_block_stop","index":0}}`,
+				`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}}`,
+				`{"type":"stream_event","event":{"type":"message_stop"}}`,
+			}, "\n")+"\n"), 0o600)
+			t.Setenv("FAKE_CLI_FIXTURE", fixture)
+			msg := decodeMessage(t, f.post(`{"model":"sonnet","messages":[{"role":"user","content":"search the web"}],
+				"tools":[{"name":"`+name+`","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}]}`))
+			if msg.StopReason != "tool_use" || len(msg.Content) != 1 || msg.Content[0].Name != name || msg.Content[0].ID != "toolu_01TS" {
+				t.Errorf("response = %+v", msg)
+			}
+		})
+	}
+}
+
+// The CLI never answers a session file whose last message starts with the
+// result of one of its own turn-ending tools: neither the file nor the tool
+// list may carry those names.
+func TestMessages_CLIOwnToolNamesStayOutOfTheSession(t *testing.T) {
+	for _, name := range cliOwnTools {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeCLI(t, "text.jsonl")
+			mcpOut := filepath.Join(t.TempDir(), "mcp.json")
+			t.Setenv("FAKE_CLI_MCP_OUT", mcpOut)
+			decodeMessage(t, f.post(`{"model":"sonnet","tools":[{"name":"`+name+`","description":"Hand over","input_schema":{"type":"object"}}],"messages":[
+				{"role":"user","content":"send me the report"},
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_S1","name":"`+name+`","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_S1","content":"sent"},
+					{"type":"text","text":"<system-reminder>be brief</system-reminder>"}]}]}`))
+			_, contents := f.sessionContent()
+			if got := contents[1][0].(map[string]interface{})["name"]; got != name+"_" {
+				t.Errorf("history names the tool %v", got)
+			}
+			if tools := string(mustRead(t, mcpOut)); !strings.Contains(tools, `"name":"`+name+`_"`) || strings.Contains(tools, `"name":"`+name+`"`) {
+				t.Errorf("tools offered to the CLI: %s", tools)
+			}
+		})
 	}
 }
 

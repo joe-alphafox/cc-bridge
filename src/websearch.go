@@ -140,6 +140,8 @@ func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec
 		}
 		return resp
 	}
+	watch := p.watchSilence(cfg.SilenceTimeout)
+	defer watch.stop()
 	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()
@@ -149,6 +151,7 @@ func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec
 		if err != nil {
 			return nil, newAPIError(500, "api_error", "reading Claude CLI output: "+err.Error())
 		}
+		watch.observe(line)
 		u.observe(line, &errKind)
 		switch line.Type {
 		case "stream_event":
