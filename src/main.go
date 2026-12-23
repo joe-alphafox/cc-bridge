@@ -25,6 +25,8 @@ func main() {
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
 	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: bwrap (bubblewrap, Linux) or off (default: bwrap on Linux, off elsewhere; env CC_BRIDGE_SANDBOX)")
+	backendFlag := flag.String("backend", "", "How to run Claude Code: cli (default; the machine's Claude login) or sdk (the Claude Agent SDK, with ANTHROPIC_API_KEY; env CC_BRIDGE_BACKEND)")
+	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: client (default; only the client's system prompt) or claude_code (Claude Code's own, followed by the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
 	checkFlag := flag.Bool("check", false, "Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -61,11 +63,26 @@ func main() {
 	}
 	defer removeInstance(instanceDir)
 
+	backend := firstNonEmpty(*backendFlag, os.Getenv("CC_BRIDGE_BACKEND"), backendCLI)
+	systemPrompt := firstNonEmpty(*systemPromptFlag, os.Getenv("CC_BRIDGE_SYSTEM_PROMPT"), systemPromptClient)
+	sdk, err := sdkFromEnv(backend, systemPrompt, sessionDir)
+	if err != nil {
+		removeInstance(instanceDir)
+		log.Fatal(err)
+	}
+	defer sdk.stop()
+
 	cliPath := getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
 	var sb *sandbox
 	switch mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS); mode {
 	case "off":
-		if *checkFlag {
+		if *checkFlag && sdk != nil {
+			if _, cerr := sdk.host(); cerr != nil {
+				removeInstance(instanceDir)
+				log.Fatalf("The Agent SDK does not run: %v", cerr)
+			}
+			sdk.stop()
+		} else if *checkFlag {
 			out, cerr := exec.Command(cliPath, "--version").CombinedOutput()
 			if cerr != nil {
 				removeInstance(instanceDir)
@@ -74,6 +91,10 @@ func main() {
 			log.Printf("Sandbox: off (CLI %s)", strings.TrimSpace(string(out)))
 		}
 	case "bwrap":
+		if sdk != nil {
+			removeInstance(instanceDir)
+			log.Fatal("The SDK backend does not support the bwrap sandbox yet (CC_BRIDGE_SANDBOX=off runs it without a sandbox)")
+		}
 		if sb, err = newSandbox(instanceDir, sessionDir); err == nil {
 			var version string
 			if version, err = sb.probe(cliPath); err == nil {
@@ -94,6 +115,10 @@ func main() {
 		os.Exit(0)
 	}
 
+	projectsDir := cliProjectsDir(sb)
+	if sdk != nil {
+		projectsDir = sdk.projectsDir()
+	}
 	srv := newServer(Config{
 		CLIPath:        cliPath,
 		CLITimeout:     getEnvDuration("CLAUDE_CLI_TIMEOUT", 0),
@@ -114,7 +139,10 @@ func main() {
 		ParkTTL:        getEnvDuration("CC_BRIDGE_PARK_TTL", 10*time.Minute),
 		TranscriptMax:  getEnvInt("CC_BRIDGE_TRANSCRIPT_MAX", 64),
 		TranscriptTTL:  getEnvDuration("CC_BRIDGE_TRANSCRIPT_TTL", time.Hour),
-		ProjectsDir:    cliProjectsDir(sb),
+		ProjectsDir:    projectsDir,
+		SDK:            sdk,
+		ResidentMax:    getEnvInt("CC_BRIDGE_RESIDENT_MAX", 8),
+		ResidentTTL:    getEnvDuration("CC_BRIDGE_RESIDENT_TTL", 10*time.Minute),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
@@ -146,12 +174,21 @@ func main() {
 			log.Printf("Could not gracefully shutdown: %v", err)
 		}
 		srv.parks.closeAll()
+		srv.residents.closeAll()
 		srv.transcripts.closeAll()
 		close(done)
 	}()
 
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
+	if sdk != nil {
+		log.Printf("Backend: Claude Agent SDK with an API key (system prompt: %s)", sdk.SystemPrompt)
+		if srv.residents.enabled() {
+			log.Printf("Resident sessions: up to %d wait %v for the next user message", srv.cfg.ResidentMax, srv.residents.ttl)
+		} else {
+			log.Printf("Resident sessions: off")
+		}
+	}
 	if srv.parks.enabled() {
 		log.Printf("Parking: up to %d CLIs wait %v for client tool results", srv.cfg.ParkMax, srv.parks.ttl)
 	} else {

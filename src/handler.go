@@ -38,6 +38,8 @@ type server struct {
 	parks   *parkPool
 	// transcripts are the CLI's own transcripts kept for reuse.
 	transcripts *transcriptStore
+	// residents are SDK sessions kept alive between user turns.
+	residents *residentPool
 }
 
 func newServer(cfg Config) *server {
@@ -53,8 +55,12 @@ func newServer(cfg Config) *server {
 	if cfg.QueueTimeout <= 0 {
 		cfg.QueueTimeout = 60 * time.Second
 	}
+	if cfg.SDK == nil || cfg.TranscriptMax <= 0 {
+		cfg.ResidentMax = 0 // a session is recognised by its transcript's key
+	}
 	return &server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), stats: newServerStats(), usage: newUsageTracker(),
-		parks: newParkPool(cfg.ParkMax, cfg.ParkTTL), transcripts: newTranscriptStore(cfg.TranscriptMax, cfg.TranscriptTTL)}
+		parks: newParkPool(cfg.ParkMax, cfg.ParkTTL), transcripts: newTranscriptStore(cfg.TranscriptMax, cfg.TranscriptTTL),
+		residents: newResidentPool(cfg.ResidentMax, cfg.ResidentTTL)}
 }
 
 func (s *server) routes() http.Handler {
@@ -242,14 +248,18 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	reuseKey := ""
 	if s.transcripts.enabled() && !opts.schemaMode {
 		tr = &transcriptTicket{model: spec.Model, nativeTools: tools != nil, messages: messages}
+		if s.cfg.SDK != nil {
+			tr.system = spec.System
+		}
 		spec.Persist = true
 		if n := len(messages); n >= 2 && messages[n-2].Role == "assistant" {
-			reuseKey = conversationKey(spec.Model, tools != nil, messages[:n-1])
+			reuseKey = tr.key(messages[:n-1])
 		}
 		defer tr.release(s.cfg.ProjectsDir)
 	}
+	resident := tr != nil && s.residents.enabled()
 	// takeTranscript claims the previous request's transcript, stopping a
-	// parked CLI still attached to it.
+	// parked CLI or resident session still attached to it.
 	takeTranscript := func() string {
 		if reuseKey == "" {
 			return ""
@@ -261,10 +271,32 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if e.parkCalls != "" {
 			s.parks.cancel(e.parkCalls)
 		}
-		if !e.wait(r.Context().Done()) {
+		ok := e.wait(r.Context().Done())
+		if e.resident != nil {
+			s.residents.release(e.resident)
+		}
+		if !ok {
 			return ""
 		}
 		return e.path
+	}
+	// followTranscript lets a CLI that is still running (parked or resident)
+	// write on in the transcript kept for it.
+	followTranscript := func() {
+		if tr == nil {
+			return
+		}
+		tr.lost = true
+		if reuseKey == "" {
+			return
+		}
+		if e := s.transcripts.take(reuseKey); e != nil && e.wait(r.Context().Done()) {
+			// The CLI writes its next reply only once it has the client's
+			// message: it follows what the file holds now.
+			if fi, err := os.Stat(e.path); err == nil {
+				tr.path, tr.size, tr.lost = e.path, fi.Size(), false
+			}
+		}
 	}
 
 	// A follow-up with the results of a parked run's tool calls continues
@@ -274,23 +306,13 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if tools != nil && !opts.schemaMode && s.parks.enabled() {
 		if calls, results, prefix, ok := toolFollowUp(messages); ok {
 			if run := s.parks.take(calls, parkKey(spec, opts, prefix)); run != nil {
-				next := &parkTicket{key: parkKey(spec, opts, messages), transcript: tr}
-				if tr != nil && reuseKey != "" {
-					// The parked CLI writes on in the transcript kept for it.
-					tr.lost = true
-					if e := s.transcripts.take(reuseKey); e != nil && e.wait(r.Context().Done()) {
-						// The CLI writes its next reply only once it has the
-						// results: it follows what the file holds now.
-						if fi, err := os.Stat(e.path); err == nil {
-							tr.path, tr.size, tr.lost = e.path, fi.Size(), false
-						}
-					}
-				}
+				next := &parkTicket{key: parkKey(spec, opts, messages), transcript: tr, resident: resident}
+				followTranscript()
 				if s.respondParked(w, r, req, run, results, opts, next) {
 					return
 				}
 				if tr != nil {
-					tr.lost = false // the next CLI writes its own
+					tr.lost = false // the next process writes its own
 				}
 			}
 		}
@@ -301,6 +323,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			park = &parkTicket{} // no parking, transcript only
 		}
 		park.transcript = tr
+		park.resident = resident
 	}
 
 	msgs, err := sessionMessages(messages, tools != nil)
@@ -308,11 +331,24 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	last := msgs[len(msgs)-1]
+	// A new user message for a session that still runs goes to that session.
+	if resident && reuseKey != "" && !hasToolResult(last.content) {
+		if run := s.residents.take(reuseKey, residentSettings(spec), r.Context().Done()); run != nil {
+			followTranscript()
+			if s.respondResident(w, r, req, run, last.content, opts, park) {
+				return
+			}
+			// What the session recorded of this message must not be resumed.
+			tr.rewind()
+			tr.lost = false // the next process writes its own
+		}
+	}
 	if tr != nil && tr.path == "" {
 		tr.path = takeTranscript()
 	}
 	if tr != nil && tr.path != "" {
-		if err := s.resumeTranscript(&spec, tr.path, msgs[len(msgs)-1]); err != nil {
+		if err := s.resumeTranscript(&spec, tr.path, last); err != nil {
 			log.Printf("Transcript %s not resumed (%v), writing the session file", filepath.Base(tr.path), err)
 			removeTranscript(tr.path)
 			tr.path = ""
@@ -322,7 +358,7 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// The cache marker may only reach a single API call: client tools
 		// (parking) and structured output can make the CLI call again.
 		var marker map[string]interface{}
-		if tools == nil && !opts.schemaMode {
+		if tools == nil && !opts.schemaMode && (!resident || len(last.content) > 1) {
 			marker = clientPrefixMarker(s.cfg.CacheTTL)
 		}
 		path, marked, err := prepareSession(&spec, s.cfg.SessionDir, s.cfg.cliWorkDir(), msgs, marker)
@@ -336,6 +372,13 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.marked = marked
 			tr.path = path // the CLI's transcript of this run
+			if marked {
+				// A session's second request would carry the marker as a
+				// fifth breakpoint, so this one ends with its reply. Only a
+				// message of several blocks can grow by blocks and use the
+				// marker: a chat's first message stays resident.
+				park.resident = false
+			}
 		} else if path != "" {
 			defer os.Remove(path)
 		}
@@ -491,8 +534,27 @@ func canRetryInLegacy(ctx context.Context, spec runSpec, err error) bool {
 // the CLI died while parked): the request is then answered from the session
 // file.
 func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req AnthropicRequest, run *parkedRun, results map[string]map[string]interface{}, opts relayOptions, next *parkTicket) bool {
+	return s.respondWaiting(w, r, req, run.p, "parked", "Parked CLI for "+run.calls, func() error { return run.p.deliver(results) }, opts, next)
+}
+
+// respondResident sends the client's new message to the session that holds
+// its conversation. Like respondParked, it returns false, having written
+// nothing, when the session cannot continue.
+func (s *server) respondResident(w http.ResponseWriter, r *http.Request, req AnthropicRequest, run *residentRun, content []map[string]interface{}, opts relayOptions, next *parkTicket) bool {
+	// No host note: the session got it with its first message.
+	return s.respondWaiting(w, r, req, run.p, "resident", "Resident session", func() error {
+		message, err := buildStdinMessage(content)
+		if err != nil {
+			return err
+		}
+		return run.say(message)
+	}, opts, next)
+}
+
+// respondWaiting answers a request with a CLI that is already running: send
+// gives it the client's message. what names it in the log.
+func (s *server) respondWaiting(w http.ResponseWriter, r *http.Request, req AnthropicRequest, p *cliProcess, mode, what string, send func() error, opts relayOptions, next *parkTicket) bool {
 	ctx := r.Context()
-	p := run.p
 	if next.transcript != nil && next.transcript.lost {
 		p.afterExit = func() {
 			removeTranscript(findProjectTranscript(s.cfg.ProjectsDir, p.sessionID))
@@ -500,7 +562,7 @@ func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req Anthr
 		}
 	}
 	rec := newRequestRecord(r, req)
-	rec.mode = "parked"
+	rec.mode = mode
 	if err := s.acquire(ctx); err != nil {
 		// Waiting again for a slot to resume from the session file would
 		// not help: answer like any request that got no slot.
@@ -510,12 +572,12 @@ func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req Anthr
 		return true
 	}
 	defer s.release()
-	if err := p.deliver(results); err != nil {
-		log.Printf("Parked CLI for %s is gone (%v), resuming from the session file", run.calls, err)
+	if err := send(); err != nil {
+		log.Printf("%s is gone (%v), resuming from the session file", what, err)
 		p.stop()
 		return false
 	}
-	debugLog("Continuing parked CLI with the results of %s", run.calls)
+	debugLog("Continuing: %s", what)
 	var sse *sseSink
 	var sink eventSink
 	col := newCollector()
@@ -528,7 +590,7 @@ func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req Anthr
 	before := p.progress
 	_, err := s.drive(ctx, p, opts, sink, next)
 	if err != nil && ctx.Err() == nil && p.progress == before && (sse == nil || !sse.started) {
-		log.Printf("Parked CLI for %s ended without output (%v), resuming from the session file", run.calls, err)
+		log.Printf("%s ended without output (%v), resuming from the session file", what, err)
 		return false
 	}
 	defer func() { s.finishRequest(ctx, rec, err) }()
@@ -586,6 +648,7 @@ func (s *server) run(ctx context.Context, spec runSpec, fallback string, opts re
 type parkTicket struct {
 	key        string // parkKey of the conversation the run answers, "" for no parking
 	transcript *transcriptTicket
+	resident   bool // keep an SDK session for the next user message
 }
 
 // runOnce runs the CLI once and relays a single assistant message to sink.
@@ -677,6 +740,7 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 
 	watch := p.watchSilence(s.cfg.SilenceTimeout)
 	defer watch.stop()
+	defer p.limitTurn(s.cfg.CLITimeout)()
 	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()
@@ -715,7 +779,7 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 					if parked {
 						calls = strings.Join(rl.clientCalls, ",")
 					}
-					keep = s.keepTranscript(p, tr, reply, rl, !parked, calls)
+					keep = s.keepTranscript(p, tr, reply, rl, !parked, calls, nil)
 				}
 				return done, err
 			}
@@ -740,7 +804,14 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 			}
 			done, err := commit("")
 			if err == nil && reply != nil && reusableStop[rl.stopReason] {
-				keep = s.keepTranscript(p, tr, reply, rl, true, "")
+				// After a refusal the session would go on from it: a new
+				// process starts from the transcript instead.
+				if park.resident && rl.stopReason != "refusal" && detach() {
+					keep = s.keepResident(p, tr, reply, rl)
+				}
+				if keep == nil {
+					keep = s.keepTranscript(p, tr, reply, rl, true, "", nil)
+				}
 			}
 			return done, err
 
@@ -800,20 +871,41 @@ func (t teeSink) send(event string, p map[string]interface{}) error {
 	return t.a.send(event, p)
 }
 
+// keepResident keeps the SDK session p for the conversation's next user
+// message, along with its transcript, which is resumed if the session is gone
+// by then or was started with other settings. It returns nil when the reply
+// cannot be keyed.
+func (s *server) keepResident(p *cliProcess, t *transcriptTicket, reply *collector, rl *relay) func() {
+	msg, err := replyMessage(reply.response())
+	if err != nil {
+		return nil
+	}
+	p.turns++
+	run := &residentRun{p: p, key: t.key(append(append([]Message{}, t.messages...), msg)), settings: p.settings, turns: p.turns}
+	s.residents.add(run)
+	keep := s.keepTranscript(p, t, reply, rl, false, "", run)
+	return func() {
+		go s.residents.settle(run)
+		if keep != nil {
+			keep()
+		}
+	}
+}
+
 // keepTranscript registers the CLI's transcript of this run for the
 // conversation's next request, and returns what drive runs instead of
 // stopping the CLI: in the background, wait until the transcript holds the
-// reply, then stop the CLI (stop is false for a parked CLI, which keeps
-// waiting for its tool results). It returns nil when the reply cannot be
+// reply, then stop the CLI (stop is false for a parked CLI or a resident
+// session, which keeps running). It returns nil when the reply cannot be
 // keyed.
-func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *collector, rl *relay, stop bool, parkCalls string) func() {
+func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *collector, rl *relay, stop bool, parkCalls string, resident *residentRun) func() {
 	msg, err := replyMessage(reply.response())
 	if err != nil || rl.messageID == "" || rl.upstreamBlocks == 0 || t.lost {
 		return nil
 	}
-	key := conversationKey(t.model, t.nativeTools, append(append([]Message{}, t.messages...), msg))
+	key := t.key(append(append([]Message{}, t.messages...), msg))
 	t.handOver()
-	e := s.transcripts.add(key, parkCalls)
+	e := s.transcripts.add(key, parkCalls, resident)
 	path, size, sessionID, msgID, blocks, marked := t.path, t.size, p.sessionID, rl.messageID, rl.upstreamBlocks, t.marked
 	flush := s.cfg.TranscriptFlush
 	if flush <= 0 {

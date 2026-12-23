@@ -180,6 +180,11 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
 		return
 	}
+	if s.cfg.SDK != nil {
+		// Usage windows belong to a Claude subscription.
+		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "The SDK backend uses an API key, which has no subscription usage windows")
+		return
+	}
 	u := s.usage
 	u.fetchMu.Lock()
 	defer u.fetchMu.Unlock()

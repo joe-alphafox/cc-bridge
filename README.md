@@ -334,6 +334,8 @@ Anthropic API
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
 | `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
+| `--backend` | `cli` | How Claude Code runs: `cli` or `sdk` (see [SDK backend](#sdk-backend)) |
+| `--system-prompt` | `client` | SDK backend: `client` or `claude_code` |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
@@ -361,12 +363,39 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most Claude CLI transcripts kept for the next request of their conversation (see Extended thinking); `0` turns transcript reuse off and every request resumes from a session file written from its messages |
 | `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for the conversation's next request |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, the headings of system prompt sections that changed, the request's top-level fields, where the client put `cache_control`, a hash and length per block of the last message, and whether the bridge added its cache breakpoint; no content) to diagnose prompt cache misses |
+| `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI with the machine's login; `sdk`: run Claude Code through the Claude Agent SDK with `ANTHROPIC_API_KEY` |
+| `CC_BRIDGE_SYSTEM_PROMPT` | `client` | SDK backend. `client`: only the client's system prompt; `claude_code`: Claude Code's own, then the client's |
+| `ANTHROPIC_API_KEY` | none | SDK backend: the API key (required; a Claude login token is refused) |
+| `ANTHROPIC_BASE_URL` | the API's | SDK backend: another API endpoint |
+| `CC_BRIDGE_RESIDENT_MAX` | `8` | SDK backend: most Claude Code processes kept between user messages (`0`: off), about 200 MB of memory each |
+| `CC_BRIDGE_RESIDENT_TTL` | `10m` | SDK backend: how long such a process waits for the next message |
+| `CC_BRIDGE_SDK_HOST` | `sdk-host/host.mjs` | SDK backend: the host script, searched next to the binary, one directory above it and in the working directory |
+| `CC_BRIDGE_NODE` | `node` | SDK backend: the Node executable (20 or later) |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`), including time spent waiting for tool results |
 
 ---
+
+### SDK backend
+
+By default the bridge runs the Claude CLI with the login of the machine. With `--backend sdk` it runs Claude Code through the official [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) and your Anthropic API key. Clients use the same endpoints and need no change.
+
+```bash
+make build sdk-host        # sdk-host installs the SDK with its own Claude Code (Node 20+)
+ANTHROPIC_API_KEY=sk-ant-api03-... ./build/ccbridge --backend sdk
+```
+
+| | `cli` | `sdk` |
+|---|---|---|
+| Billing | the machine's Claude login | the API key |
+| Next message of a conversation | a new process resumes the transcript | the same process continues |
+| System prompt | the client's | the client's, or Claude Code's own followed by the client's (`--system-prompt claude_code`) |
+| Sandbox on Linux | yes | not yet: set `CC_BRIDGE_SANDBOX=off` |
+| `/usage` | the subscription's usage windows | `404` |
+
+A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude login, settings and `CLAUDE.md` files are not used. With `claude_code`, the memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
 
 ## Project Structure
 
@@ -379,6 +408,8 @@ cc-bridge/
 │   ├── cli.go             # CLI flags, model/effort mapping, process handling
 │   ├── session.go         # API messages → resumed Claude Code session (native mode)
 │   ├── mcp.go             # Client tools served to the CLI as an in-process MCP server
+│   ├── sdkhost.go         # SDK backend: the Agent SDK host process
+│   ├── resident.go        # SDK backend: processes kept between user messages
 │   ├── websearch.go       # Web search server tool via the CLI's WebSearch
 │   ├── selfcheck.go       # Startup check of the CLI
 │   ├── content.go         # Legacy mode: API messages → one stream-json user turn
@@ -387,6 +418,7 @@ cc-bridge/
 │   ├── tools.go           # Legacy tool use emulation
 │   ├── testdata/          # Fake CLI + captured CLI output for unit tests
 │   └── *_test.go          # Tests
+├── sdk-host/              # SDK backend: Node script running the Claude Agent SDK
 ├── deploy/cc-bridge.service  # systemd user service (make install-service)
 ├── deploy/deploy-fleet.py # install on many machines over ssh, one Cloudflare tunnel + subdomain each
 ├── app/macos/             # macOS menu bar app (Swift)
@@ -411,6 +443,9 @@ make test
 
 # Integration tests (requires authenticated Claude CLI)
 make test-integration
+
+# SDK backend: the real SDK against a local stand-in for the API (no key, no cost)
+make sdk-host test-sdk
 ```
 
 ---

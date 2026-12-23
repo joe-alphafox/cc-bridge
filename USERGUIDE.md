@@ -137,6 +137,8 @@ You should see:
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without `--api-key` |
 | `--max-concurrency` | `8` | Maximum number of Claude CLI processes at once; extra requests wait |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
+| `--backend` | `cli` | How Claude Code runs: `cli` or `sdk` (see [SDK backend](README.md#sdk-backend)) |
+| `--system-prompt` | `client` | SDK backend: `client` or `claude_code` |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
@@ -162,6 +164,14 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_PARK_TTL` | `10m` | How long a waiting CLI keeps waiting for the client's tool results before it is stopped (the next step then resumes from a session file) |
 | `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most Claude CLI transcripts kept for the next request of their conversation (see Extended thinking); `0` turns transcript reuse off and every request resumes from a session file written from its messages |
 | `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for the conversation's next request |
+| `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI with the machine's login; `sdk`: run Claude Code through the Claude Agent SDK with `ANTHROPIC_API_KEY` |
+| `CC_BRIDGE_SYSTEM_PROMPT` | `client` | SDK backend. `client`: only the client's system prompt; `claude_code`: Claude Code's own, then the client's |
+| `ANTHROPIC_API_KEY` | none | SDK backend: the API key (required; a Claude login token is refused) |
+| `ANTHROPIC_BASE_URL` | the API's | SDK backend: another API endpoint |
+| `CC_BRIDGE_RESIDENT_MAX` | `8` | SDK backend: most Claude Code processes kept between user messages (`0`: off), about 200 MB of memory each |
+| `CC_BRIDGE_RESIDENT_TTL` | `10m` | SDK backend: how long such a process waits for the next message |
+| `CC_BRIDGE_SDK_HOST` | `sdk-host/host.mjs` | SDK backend: the host script, searched next to the binary, one directory above it and in the working directory |
+| `CC_BRIDGE_NODE` | `node` | SDK backend: the Node executable (20 or later) |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |

@@ -17,7 +17,7 @@ import (
 // requestRecord follows one /v1/messages request.
 type requestRecord struct {
 	start   time.Time
-	mode    string // native, legacy, websearch
+	mode    string // native, transcript, parked, resident, legacy, websearch
 	model   string // requested model
 	stream  bool
 	session string // client session ID prefix (Claude Code sends one)
@@ -231,6 +231,8 @@ func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"uptime_seconds": int64(time.Since(st.started).Seconds()),
 		"parking":        s.parks.stats(),
 		"transcripts":    s.transcripts.stats(),
+		"resident":       s.residents.stats(),
+		"backend":        s.cfg.backend(),
 		"requests": map[string]int64{
 			"total": st.requests, "ok": st.requests - st.failed - st.cancelled - st.overloaded,
 			"failed": st.failed, "cancelled": st.cancelled, "overloaded": st.overloaded,

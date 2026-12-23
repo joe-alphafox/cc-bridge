@@ -25,6 +25,14 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
+	if s.cfg.SDK != nil {
+		models, err := s.refreshModels(ctx)
+		if err != nil {
+			return "", fmt.Errorf("the Agent SDK cannot start Claude Code: %v", err)
+		}
+		return fmt.Sprintf("Agent SDK, %d models available", len(models)), nil
+	}
+
 	version, err := exec.CommandContext(ctx, s.cfg.CLIPath, "--version").Output()
 	if err != nil {
 		return "", fmt.Errorf("cannot run %s --version: %v", s.cfg.CLIPath, err)

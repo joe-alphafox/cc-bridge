@@ -49,7 +49,13 @@ const initializeRequest = `{"type":"control_request","request_id":"ccbridge_mode
 
 // fetchCLIModels asks the CLI for its model picker entries.
 func fetchCLIModels(ctx context.Context, cfg Config) ([]cliModel, error) {
-	p, err := startProcess(ctx, cfg, append([]string{"-p"}, baseCLIArgs()...), nil, []byte(initializeRequest), false)
+	var p *cliProcess
+	var err error
+	if cfg.SDK != nil {
+		p, err = cfg.SDK.initialize(ctx, cfg)
+	} else {
+		p, err = startProcess(ctx, cfg, append([]string{"-p"}, baseCLIArgs()...), nil, []byte(initializeRequest), false)
+	}
 	if err != nil {
 		return nil, err
 	}

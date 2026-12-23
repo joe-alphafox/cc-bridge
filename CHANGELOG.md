@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- SDK backend (`--backend sdk`): Claude Code is run by the official Claude Agent SDK, with an Anthropic API key (`ANTHROPIC_API_KEY`) instead of the machine's Claude login. The API of the bridge is the same. The CLI backend stays the default and does not change.
+- With the SDK backend, a conversation keeps its Claude Code process between user messages (`CC_BRIDGE_RESIDENT_MAX`, default 8, `0` off; `CC_BRIDGE_RESIDENT_TTL`, default 10m; `mode=resident` in the log, `resident` on `/stats`). A request goes to that process only when its history, system prompt, tools, `max_tokens` and effort are what the process holds; anything else resumes the transcript or a session file in a new process.
+- With the SDK backend, `--system-prompt claude_code` keeps Claude Code's own system prompt and appends the client's. By default the model gets the client's only.
+
 ## 0.13.5
 
 ### Fixed
