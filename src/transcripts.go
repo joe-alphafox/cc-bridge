@@ -298,6 +298,9 @@ type transcriptTicket struct {
 	// the ticket owns it until the run hands it over to the store.
 	path string
 	size int64 // its size before the run (a retry truncates it back)
+	// marked: the message on stdin carries clientPrefixMarker, which the
+	// transcript must lose before a later request resumes it.
+	marked bool
 
 	mu         sync.Mutex
 	handedOver bool
@@ -488,6 +491,68 @@ func moveFile(src, dst string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+// unmarkTranscript removes cache_control from the content blocks of the user
+// entries of the transcript at path: the CLI records the message sent on
+// stdin as it was, with clientPrefixMarker, and resumed with it the next
+// request would carry five breakpoints, which the API refuses. The bridge
+// sends no other cache_control (sessionContent drops the client's), and the
+// field is not part of the cached prefix, so the next request still reads
+// it. Only lines holding the field are decoded and written again.
+func unmarkTranscript(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := bytes.Split(data, []byte("\n"))
+	changed := false
+	for i, line := range lines {
+		if !bytes.Contains(line, []byte(`"cache_control"`)) {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber() // numbers are written back as they were
+		var e map[string]interface{}
+		if dec.Decode(&e) != nil || e["type"] != "user" {
+			continue
+		}
+		msg, _ := e["message"].(map[string]interface{})
+		blocks, _ := msg["content"].([]interface{})
+		found := false
+		for _, b := range blocks {
+			if m, ok := b.(map[string]interface{}); ok {
+				if _, has := m["cache_control"]; has {
+					delete(m, "cache_control")
+					found = true
+				}
+			}
+		}
+		if !found {
+			continue
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(e); err != nil {
+			return err
+		}
+		lines[i] = bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".unmark"
+	if err := os.WriteFile(tmp, bytes.Join(lines, []byte("\n")), fi.Mode().Perm()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // appendToolResults appends the user message content (tool results) to the

@@ -231,37 +231,88 @@ func webSearchResultText(b map[string]interface{}) string {
 // file in dir and the last user message to stdin, or, when that message
 // carries tool results, the whole conversation goes to the file (Continue).
 // It returns the session file to remove after the run ("" for none).
-func prepareSession(spec *runSpec, dir, cwd string, msgs []sessionMessage) (string, error) {
+//
+// marker (clientPrefixMarker, nil for none) is put on the last block the
+// client sent when msgs is a single user message sent on stdin; marked tells
+// whether it was. Only a run that makes a single API call may get one.
+func prepareSession(spec *runSpec, dir, cwd string, msgs []sessionMessage, marker map[string]interface{}) (path string, marked bool, err error) {
 	last := msgs[len(msgs)-1]
 	if hasToolResult(last.content) {
 		path, err := writeSessionFile(dir, cwd, spec.Model, msgs)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		spec.Resume, spec.Continue = path, true
-		return path, nil
+		return path, false, nil
 	}
-	stdin, err := buildStdinMessage(append(append([]map[string]interface{}{}, last.content...), hostNote(cwd, false)))
+	content := append([]map[string]interface{}{}, last.content...)
+	if len(msgs) == 1 && marker != nil && len(content) > 0 {
+		content[len(content)-1] = withCacheControl(content[len(content)-1], marker)
+		marked = true
+	}
+	stdin, err := buildStdinMessage(append(content, hostNote(cwd, false)))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	spec.Stdin = stdin
 	if len(msgs) == 1 {
-		return "", nil
+		return "", marked, nil
 	}
-	path, err := writeSessionFile(dir, cwd, spec.Model, msgs[:len(msgs)-1])
+	path, err = writeSessionFile(dir, cwd, spec.Model, msgs[:len(msgs)-1])
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	spec.Resume = path
-	return path, nil
+	return path, false, nil
+}
+
+// clientPrefixMarker returns the prompt cache breakpoint prepareSession puts
+// on the last block the client sent, before the host note and the CLI's
+// environment section that follow it. The CLI's own breakpoints are on the
+// end of the message, so an entry it writes ends with the note and the
+// environment and is never a prefix of the next request. A client that
+// resends one user message with blocks appended (Claude Code's auto-mode
+// classifier sends the conversation so far, once per tool call) therefore
+// rewrote all of it to the cache on every request; an entry at the client's
+// last block lets the next request read everything up to it.
+//
+// The API allows four breakpoints and the CLI uses up to four: two on the
+// system prompt, one on the last assistant message and one on the end of
+// the conversation. A request with no assistant message leaves one free, so
+// the marker may only reach an API call made for a single user message: a
+// run that can make a second call in the same CLI process (client tools,
+// structured output, web search) gets none, and a kept transcript loses it
+// (unmarkTranscript) before the next request resumes it.
+//
+// It carries the CLI's ttl (Config.CacheTTL), because the API refuses a
+// 1-hour breakpoint after a 5-minute one. With "auto" the CLI picks the ttl
+// and nil is returned.
+func clientPrefixMarker(cacheTTL string) map[string]interface{} {
+	switch cacheTTL {
+	case "1h":
+		return map[string]interface{}{"type": "ephemeral", "ttl": "1h"}
+	case "5m":
+		return map[string]interface{}{"type": "ephemeral"}
+	}
+	return nil
+}
+
+// withCacheControl returns a copy of block carrying marker.
+func withCacheControl(block, marker map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(block)+1)
+	for k, v := range block {
+		out[k] = v
+	}
+	out["cache_control"] = marker
+	return out
 }
 
 // hostNote is added to the end of the final user message. The CLI appends
 // an environment section describing the bridge host (working directory,
 // scratchpad, platform) right after it; the note keeps the model on the
 // client's environment. Being in the last message, it does not affect the
-// cached prefix of later requests.
+// cached prefix of a later request that adds messages; one that only adds
+// blocks to the same message relies on clientPrefixMarker.
 //
 // When the message carries tool results, the CLI (answering the session
 // file's last message with CLAUDE_CODE_RESUME_INTERRUPTED_TURN) also adds
