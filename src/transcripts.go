@@ -293,6 +293,10 @@ type transcriptTicket struct {
 	model       string
 	nativeTools bool
 	messages    []Message // the request's messages (system messages folded)
+	// lost: the request goes to a parked CLI whose transcript is gone
+	// (evicted, expired or never written). The CLI appends to a new file that
+	// lacks what came before, so that file is not kept.
+	lost bool
 
 	// path is the session file the run resumes ("" for a first message);
 	// the ticket owns it until the run hands it over to the store.

@@ -330,3 +330,68 @@ func TestClientMCPTools_LiftResultSizeLimit(t *testing.T) {
 		t.Errorf("tools = %s", data)
 	}
 }
+
+// A parked CLI outlives its transcript when the store evicts it or its TTL
+// ends. The CLI then writes on in a new file without the conversation's
+// beginning, which must neither be resumed nor stay on disk.
+func TestPark_LostTranscriptIsNotResumed(t *testing.T) {
+	const question = "Weather in Tokyo and Paris?"
+	const reply = "Tokyo is sunny; Paris is rainy."
+	text := func(role, s string) string {
+		return `{"role":"` + role + `","content":[{"type":"text","text":"` + s + `"}]},`
+	}
+	for name, earlier := range map[string]string{
+		"new session":     "",                                            // the CLI's file is in ProjectsDir
+		"resumed session": text("user", "hi") + text("assistant", "hey"), // in SessionDir
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _ := newParkCLI(t, func(c *Config) {
+				// As in the sandbox: transcripts stay inside the session directory.
+				c.ProjectsDir = filepath.Join(c.SessionDir, "projects")
+				c.TranscriptMax, c.TranscriptTTL = 1, time.Minute
+				t.Setenv("FAKE_CLI_PROJECTS", c.ProjectsDir)
+			})
+			files := func() []string {
+				a, _ := filepath.Glob(filepath.Join(f.server.cfg.SessionDir, "*.jsonl"))
+				b, _ := filepath.Glob(filepath.Join(f.server.cfg.ProjectsDir, "*", "*.jsonl"))
+				return append(a, b...)
+			}
+			waitNoFiles := func(when string) {
+				t.Helper()
+				for deadline := time.Now().Add(5 * time.Second); len(files()) > 0; time.Sleep(20 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Errorf("%s: transcripts left: %v", when, files())
+						return
+					}
+				}
+			}
+			request := func(body string) string {
+				return strings.Replace(body, `"messages":[`, `"messages":[`+earlier, 1)
+			}
+
+			decodeMessage(t, f.post(request(parkFirst)))
+			waitStored(t, f, 1)
+			f.server.transcripts.add("another conversation", "") // evicts it
+			waitNoFiles("after the eviction")
+
+			followUp := request(parkFollowUp(false, question, parkResults))
+			if got := decodeMessage(t, f.post(followUp)); got.Content[0].Text != reply {
+				t.Fatalf("follow-up = %+v", got)
+			}
+			if st := f.server.parks.stats(); st.Resumed != 1 {
+				t.Fatalf("park stats = %+v, want the parked CLI used", st)
+			}
+			waitNoFiles("after the parked CLI ended")
+
+			next := strings.TrimSuffix(followUp, "]}") + `,` + text("assistant", reply) + `{"role":"user","content":"Thanks"}]}`
+			f.post(next).Body.Close()
+			_, contents := f.sessionContent()
+			data, _ := json.Marshal(contents)
+			for _, want := range []string{question, "toolu_P1", "sunny", "toolu_P2", reply, "Thanks"} {
+				if !strings.Contains(string(data), want) {
+					t.Errorf("the CLI was not given %q: %s", want, data)
+				}
+			}
+		})
+	}
+}

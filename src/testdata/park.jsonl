@@ -10,6 +10,9 @@
 {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}}
 {"type":"stream_event","event":{"type":"message_stop"}}
 {"type":"assistant","message":{"id":"msg_park1","content":[{"type":"tool_use","id":"toolu_P1","name":"get_weather","input":{"location":"Tokyo"}}]}}
+#RECORD {"type":"user","uuid":"p1","message":{"role":"user","content":[{"type":"text","text":"Weather in Tokyo and Paris?"}]}}
+#RECORD {"type":"assistant","uuid":"p2","apiBlockIndex":0,"message":{"id":"msg_park1","role":"assistant","content":[{"type":"tool_use","id":"toolu_P1","name":"get_weather","input":{"location":"Tokyo"}}]}}
+#RECORD {"type":"assistant","uuid":"p3","apiBlockIndex":1,"message":{"id":"msg_park1","role":"assistant","content":[{"type":"tool_use","id":"toolu_P2","name":"get_weather","input":{"location":"Paris"}}]}}
 #WAIT
 {"type":"control_request","request_id":"call_1","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_weather","arguments":{"location":"Tokyo"},"_meta":{"claudecode/toolUseId":"toolu_P1","progressToken":1}}}}}
 #WAIT
@@ -18,6 +21,7 @@
 #WAIT
 {"type":"control_request","request_id":"call_2","request":{"subtype":"mcp_message","server_name":"client","message":{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_weather","arguments":{"location":"Paris"},"_meta":{"claudecode/toolUseId":"toolu_P2","progressToken":2}}}}}
 #WAIT
+#RECORD {"type":"user","uuid":"p4","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_P1","content":"sunny"},{"type":"tool_result","tool_use_id":"toolu_P2","content":"rain"}]}}
 {"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_park2","model":"claude-haiku-5-5","usage":{"input_tokens":3,"cache_read_input_tokens":180,"output_tokens":1}}}}
 {"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
 {"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Tokyo is sunny; Paris is rainy."}}}
@@ -25,3 +29,4 @@
 {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}}}
 {"type":"stream_event","event":{"type":"message_stop"}}
 {"type":"result","subtype":"success","is_error":false,"result":"Tokyo is sunny; Paris is rainy.","stop_reason":"end_turn"}
+#RECORD {"type":"assistant","uuid":"p5","apiBlockIndex":0,"message":{"id":"msg_park2","role":"assistant","content":[{"type":"text","text":"Tokyo is sunny; Paris is rainy."}]}}

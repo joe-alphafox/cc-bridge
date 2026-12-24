@@ -453,6 +453,8 @@ type cliProcess struct {
 	progress int // stream events and results relayed so far
 
 	silent atomic.Bool // killed by watchSilence
+
+	afterExit func() // removes files nobody else owns, or nil
 }
 
 // startCLI launches the CLI for spec. The process is not tied to a request
@@ -647,6 +649,9 @@ func (p *cliProcess) initResponse(line cliLine) bool {
 func (p *cliProcess) wait() error {
 	p.once.Do(func() {
 		p.waitErr = p.cmd.Wait()
+		if p.afterExit != nil {
+			p.afterExit()
+		}
 		p.cancel()
 	})
 	return p.waitErr
