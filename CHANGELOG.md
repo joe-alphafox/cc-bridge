@@ -4,6 +4,7 @@
 
 ### Fixed
 - The model could lose the beginning of a conversation, without any error. When a new conversation's first reply called client tools and the bridge dropped its transcript while the CLI waited for the results (more than `CC_BRIDGE_TRANSCRIPT_MAX` kept, or expired), the CLI wrote on in a new file that began with the tool results, and the next user message resumed that file. The bridge no longer keeps such a file: it is removed when the CLI ends, and the next message is answered from the client's full history. In a later turn of a conversation the same case cost no history but up to 5 s before the next message, because the bridge waited for a reply in a file it did not find.
+- On Linux with the sandbox (the default), a bridge that had served no conversation for 10 days could fail every request until it was restarted, as in 0.13.4's first entry: the sandbox also mounts a private home and a `projects` directory from `/tmp`, and bubblewrap refuses to start when either is missing. They are now created again before each CLI start, with the private copy of `~/.claude.json`.
 
 ## 0.13.4
 

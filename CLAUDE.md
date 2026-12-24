@@ -54,7 +54,7 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 | `install.sh` | Linux installer: packages (bubblewrap), Go, CLI, build, `--check`, systemd user service, Cloudflare Tunnel (`--tunnel`: `quick` by default, a hostname on your domain, or `none`; `--tunnel-token-file` runs an existing tunnel with its token), summary with URLs and API key |
 | `deploy/deploy-fleet.py` | Fleet deployment (Python stdlib + ssh): per machine, a Cloudflare tunnel, route and DNS record via the API, its token copied over ssh, `install.sh` run there, public URL checked. Never overwrites a DNS record that is not the machine's tunnel; checks ssh and DNS before creating anything |
 | `src/stats.go` | Per-request usage log line, totals on `/stats` (`meter` sink records usage) |
-| `src/tempdirs.go` | Shared CLI cwd `$TMPDIR/ccbridge-<uid>/work`, per-process session dirs `<pid>-*`; dead instances cleaned at start. `startProcess` and `writeSessionFile` recreate their directory, since systemd-tmpfiles removes `/tmp` entries unchanged for 10 days |
+| `src/tempdirs.go` | Shared CLI cwd `$TMPDIR/ccbridge-<uid>/work`, per-process session dirs `<pid>-*`; dead instances cleaned at start. `startProcess`, `writeSessionFile` and, for the sandbox's mounts, `sandbox.prepareDirs` recreate their directories, since systemd-tmpfiles removes `/tmp` entries unchanged for 10 days |
 | `src/content.go` | Legacy mode: messages → one user turn (transcript); relay notice; system messages |
 | `src/relay.go` | Relays upstream stream events; `collector` builds a full response; `emitFullMessage` replays one as SSE |
 | `src/streaming.go` | `sseSink` (lazy headers, so pre-output errors are normal HTTP errors) and `toolStreamer` (legacy) |
