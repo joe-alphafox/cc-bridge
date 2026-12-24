@@ -485,6 +485,17 @@ func startProcess(ctx context.Context, cfg Config, args, extraEnv []string, stdi
 		ctx, cancel = context.WithCancel(ctx)
 	}
 
+	// The working directory sits in the system temp directory, which hosts
+	// clean on a schedule (systemd-tmpfiles removes what has not changed for
+	// 10 days, and nothing changes in it). Recreate it rather than fail every
+	// request until the next restart.
+	if cfg.WorkDir != "" {
+		if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
+			cancel()
+			return nil, newAPIError(500, "api_error", fmt.Sprintf("failed to start Claude CLI (%s): %v", cfg.CLIPath, err))
+		}
+	}
+
 	name, argv := cfg.CLIPath, args
 	var statusR, statusW *os.File
 	if cfg.Sandbox != nil {
