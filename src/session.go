@@ -368,6 +368,10 @@ func hasToolResult(content []map[string]interface{}) bool {
 func writeSessionFile(dir, cwd, model string, msgs []sessionMessage) (string, error) {
 	sessionID := newUUID()
 	path := filepath.Join(dir, sessionID+".jsonl")
+	// dir is in the system temp directory, which hosts clean on a schedule.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
