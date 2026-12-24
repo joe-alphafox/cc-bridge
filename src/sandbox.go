@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -63,6 +64,9 @@ type sandbox struct {
 	homeDir    string // host directory mounted as sandboxHome
 	sessionDir string // host session directory, mounted at sandboxSessionDir
 	resolvDir  string // directory of the resolv.conf target outside /etc, or ""
+
+	globalConfig string     // host global config copied into homeDir, or "" (customDir)
+	dirsMu       sync.Mutex // held by prepareDirs
 }
 
 // newSandbox prepares the sandbox for this bridge process: homeDir is
@@ -89,24 +93,43 @@ func newSandbox(instanceDir, sessionDir string) (*sandbox, error) {
 		return nil, fmt.Errorf("Claude config directory %s not found (log in with the CLI first)", s.configDir)
 	}
 
-	if err := os.MkdirAll(s.projectsDir(), 0o700); err != nil {
-		return nil, err
-	}
 	s.homeDir = filepath.Join(instanceDir, "home")
-	if err := os.Mkdir(s.homeDir, 0o700); err != nil {
-		return nil, err
-	}
 	if !s.customDir {
 		// With CLAUDE_CONFIG_DIR the global config lives in that directory.
-		if err := writePrivateGlobalConfig(filepath.Join(userHome, ".claude.json"), filepath.Join(s.homeDir, ".claude.json")); err != nil {
-			return nil, err
-		}
+		s.globalConfig = filepath.Join(userHome, ".claude.json")
+	}
+	if err := s.prepareDirs(); err != nil {
+		return nil, err
 	}
 
 	if target, err := filepath.EvalSymlinks("/etc/resolv.conf"); err == nil && !strings.HasPrefix(target, "/etc/") {
 		s.resolvDir = filepath.Dir(target)
 	}
 	return s, nil
+}
+
+// prepareDirs creates what is missing of the bridge's own directories that
+// the sandbox mounts, and the private global config. It runs before every
+// CLI start: they are in the system temp directory, which hosts clean on a
+// schedule (see startProcess), and bwrap does not start when the source of a
+// mount is missing. The lock keeps a CLI from starting on a config that
+// another request is still writing.
+func (s *sandbox) prepareDirs() error {
+	s.dirsMu.Lock()
+	defer s.dirsMu.Unlock()
+	for _, dir := range []string{s.projectsDir(), s.homeDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	if s.globalConfig == "" {
+		return nil
+	}
+	private := filepath.Join(s.homeDir, ".claude.json")
+	if _, err := os.Stat(private); !errors.Is(err, os.ErrNotExist) {
+		return err // the CLI updates its copy: keep it
+	}
+	return writePrivateGlobalConfig(s.globalConfig, private)
 }
 
 // writePrivateGlobalConfig copies the CLI's global config (account and
@@ -153,6 +176,9 @@ func (s *sandbox) command(cliPath string, args []string, statusFD bool) (string,
 		return "", nil, err
 	}
 	if bin, err = filepath.EvalSymlinks(bin); err != nil {
+		return "", nil, err
+	}
+	if err := s.prepareDirs(); err != nil {
 		return "", nil, err
 	}
 	return s.bwrap, s.buildArgs(bin, args, statusFD), nil

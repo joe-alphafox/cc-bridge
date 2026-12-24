@@ -20,7 +20,9 @@
 #                      request and save the bridge's reply here
 #   FAKE_CLI_CONTROL_LOG  replay the fixture interactively: at each "#WAIT"
 #                      line, read one line from stdin (a control response)
-#                      and append it here; then wait to be killed
+#                      and append it here; then wait to be killed. The rest
+#                      of a "#RECORD" line is appended to the transcript
+#                      (FAKE_CLI_PROJECTS), as the CLI writes it while running
 #   FAKE_CLI_PROJECTS  without --no-session-persistence: print an init line
 #                      with the session ID, then after the fixture write the
 #                      transcript like the CLI (the resumed file, or
@@ -114,6 +116,8 @@ if [ -n "$FAKE_CLI_CONTROL_LOG" ]; then
     if [ "$line" = "#WAIT" ]; then
       IFS= read -r reply || exit 1
       printf '%s\n' "$reply" >> "$FAKE_CLI_CONTROL_LOG"
+    elif [ "${line#\#RECORD }" != "$line" ]; then
+      [ -n "$transcript" ] && printf '%s\n' "${line#\#RECORD }" >> "$transcript"
     else
       printf '%s\n' "$line"
     fi

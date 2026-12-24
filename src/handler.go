@@ -277,17 +277,20 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 				next := &parkTicket{key: parkKey(spec, opts, messages), transcript: tr}
 				if tr != nil && reuseKey != "" {
 					// The parked CLI writes on in the transcript kept for it.
+					tr.lost = true
 					if e := s.transcripts.take(reuseKey); e != nil && e.wait(r.Context().Done()) {
-						tr.path = e.path
 						// The CLI writes its next reply only once it has the
 						// results: it follows what the file holds now.
-						if fi, err := os.Stat(tr.path); err == nil {
-							tr.size = fi.Size()
+						if fi, err := os.Stat(e.path); err == nil {
+							tr.path, tr.size, tr.lost = e.path, fi.Size(), false
 						}
 					}
 				}
 				if s.respondParked(w, r, req, run, results, opts, next) {
 					return
+				}
+				if tr != nil {
+					tr.lost = false // the next CLI writes its own
 				}
 			}
 		}
@@ -490,6 +493,12 @@ func canRetryInLegacy(ctx context.Context, spec runSpec, err error) bool {
 func (s *server) respondParked(w http.ResponseWriter, r *http.Request, req AnthropicRequest, run *parkedRun, results map[string]map[string]interface{}, opts relayOptions, next *parkTicket) bool {
 	ctx := r.Context()
 	p := run.p
+	if next.transcript != nil && next.transcript.lost {
+		p.afterExit = func() {
+			removeTranscript(findProjectTranscript(s.cfg.ProjectsDir, p.sessionID))
+			removeTranscript(filepath.Join(s.cfg.SessionDir, p.sessionID+".jsonl"))
+		}
+	}
 	rec := newRequestRecord(r, req)
 	rec.mode = "parked"
 	if err := s.acquire(ctx); err != nil {
@@ -799,7 +808,7 @@ func (t teeSink) send(event string, p map[string]interface{}) error {
 // keyed.
 func (s *server) keepTranscript(p *cliProcess, t *transcriptTicket, reply *collector, rl *relay, stop bool, parkCalls string) func() {
 	msg, err := replyMessage(reply.response())
-	if err != nil || rl.messageID == "" || rl.upstreamBlocks == 0 {
+	if err != nil || rl.messageID == "" || rl.upstreamBlocks == 0 || t.lost {
 		return nil
 	}
 	key := conversationKey(t.model, t.nativeTools, append(append([]Message{}, t.messages...), msg))

@@ -345,3 +345,96 @@ while :; do sleep 0.1; done
 		t.Errorf("CLI did not receive SIGTERM: %v %q", err, data)
 	}
 }
+
+// fakeBwrap stands in for bubblewrap where it cannot run: like bwrap it fails
+// when the source of a mount is missing, then runs the CLI unsandboxed.
+const fakeBwrap = `cli=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift 2; break ;;
+    --bind|--ro-bind)
+      [ -e "$2" ] || { echo "bwrap: Can't find source path $2: No such file or directory" >&2; exit 1; }
+      [ "$3" = "` + sandboxCLI + `" ] && cli="$2"
+      shift 3 ;;
+    *) shift ;;
+  esac
+done
+exec "$cli" "$@"
+`
+
+// testSandboxDirs returns a sandbox on fakeBwrap whose directories were
+// prepared as at the bridge's start, and its instance directory.
+func testSandboxDirs(t *testing.T) (*sandbox, string) {
+	t.Helper()
+	home, instance := t.TempDir(), t.TempDir()
+	os.Mkdir(filepath.Join(home, ".claude"), 0o700)
+	os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"userID":"u1","projects":{"/home/me":{}}}`), 0o600)
+	s := &sandbox{
+		bwrap:        writeScript(t, fakeBwrap),
+		configDir:    filepath.Join(home, ".claude"),
+		homeDir:      filepath.Join(instance, "home"),
+		sessionDir:   filepath.Join(instance, "sessions"),
+		globalConfig: filepath.Join(home, ".claude.json"),
+	}
+	if err := s.prepareDirs(); err != nil {
+		t.Fatal(err)
+	}
+	return s, instance
+}
+
+// A request works after the host's temp cleanup removed any of the
+// directories the sandbox mounts.
+func TestSandbox_RecreatesRemovedMounts(t *testing.T) {
+	for _, removed := range []string{"home", "home/.claude.json", "sessions/projects", "sessions", "."} {
+		t.Run(removed, func(t *testing.T) {
+			s, instance := testSandboxDirs(t)
+			f := newFakeCLI(t, "text.jsonl", func(c *Config) { c.Sandbox, c.SessionDir = s, s.sessionDir })
+			if err := os.RemoveAll(filepath.Join(instance, filepath.Clean("/"+removed))); err != nil {
+				t.Fatal(err)
+			}
+			resp := f.post(`{"model":"claude-haiku-5-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
+			if resp.StatusCode != 200 {
+				t.Fatalf("status = %d after %s was removed", resp.StatusCode, removed)
+			}
+			decodeMessage(t, resp)
+			cfg, err := os.ReadFile(filepath.Join(s.homeDir, ".claude.json"))
+			if err != nil || !strings.Contains(string(cfg), "u1") || strings.Contains(string(cfg), "/home/me") {
+				t.Errorf("private .claude.json = %s (%v)", cfg, err)
+			}
+			for _, dir := range []string{s.homeDir, s.projectsDir()} {
+				if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+					t.Errorf("%s not recreated with mode 700: %v", dir, err)
+				}
+			}
+		})
+	}
+}
+
+// The CLI keeps its own state in the private config, so a later start must
+// not write the host's copy over it.
+func TestSandbox_KeepsTheCLIsConfig(t *testing.T) {
+	s, _ := testSandboxDirs(t)
+	private := filepath.Join(s.homeDir, ".claude.json")
+	os.WriteFile(private, []byte(`{"userID":"changed by the CLI"}`), 0o600)
+	if err := s.prepareDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _ := os.ReadFile(private); !strings.Contains(string(cfg), "changed by the CLI") {
+		t.Errorf("private .claude.json = %s", cfg)
+	}
+}
+
+// The same with bubblewrap itself, where it can run.
+func TestSandboxStartsAfterTempCleanup(t *testing.T) {
+	s, instance := newTestSandbox(t)
+	if err := os.RemoveAll(instance); err != nil {
+		t.Fatal(err)
+	}
+	name, args, err := s.command(writeScript(t, `cat "$HOME/.claude.json"; ls -d "$HOME/.claude/projects"`), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil || !strings.Contains(string(out), "u1") {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
