@@ -334,8 +334,8 @@ Anthropic API
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
 | `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
-| `--backend` | `cli` | How Claude Code runs: `cli` or `sdk` (see [SDK backend](#sdk-backend)) |
-| `--system-prompt` | `client` | SDK backend: `client` or `claude_code` |
+| `--backend` | `cli` | How Claude Code runs: `cli` (the Claude CLI) or `sdk` (the Claude Agent SDK); both use the machine's Claude Code subscription login (see [SDK backend](#sdk-backend)) |
+| `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` keeps Claude Code's own system prompt and appends the client's; `client` gives the client's only. The CLI backend always uses the client's |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
@@ -363,10 +363,8 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most Claude CLI transcripts kept for the next request of their conversation (see Extended thinking); `0` turns transcript reuse off and every request resumes from a session file written from its messages |
 | `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for the conversation's next request |
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, the headings of system prompt sections that changed, the request's top-level fields, where the client put `cache_control`, a hash and length per block of the last message, and whether the bridge added its cache breakpoint; no content) to diagnose prompt cache misses |
-| `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI with the machine's login; `sdk`: run Claude Code through the Claude Agent SDK with `ANTHROPIC_API_KEY` |
-| `CC_BRIDGE_SYSTEM_PROMPT` | `client` | SDK backend. `client`: only the client's system prompt; `claude_code`: Claude Code's own, then the client's |
-| `ANTHROPIC_API_KEY` | none | SDK backend: the API key (required; a Claude login token is refused) |
-| `ANTHROPIC_BASE_URL` | the API's | SDK backend: another API endpoint |
+| `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI; `sdk`: run Claude Code through the Claude Agent SDK. Both use the machine's Claude Code subscription login |
+| `CC_BRIDGE_SYSTEM_PROMPT` | `claude_code` (SDK) | SDK backend: `claude_code` (Claude Code's own prompt, then the client's) or `client` (the client's only); the CLI backend always uses the client's. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` never reach a session; `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_BASE_URL` may pass through `CC_BRIDGE_CLI_ENV_KEEP` |
 | `CC_BRIDGE_RESIDENT_MAX` | `8` | SDK backend: most Claude Code processes kept between user messages (`0`: off), about 200 MB of memory each |
 | `CC_BRIDGE_RESIDENT_TTL` | `10m` | SDK backend: how long such a process waits for the next message |
 | `CC_BRIDGE_SDK_HOST` | `sdk-host/host.mjs` | SDK backend: the host script, searched next to the binary, one directory above it and in the working directory |
@@ -380,22 +378,26 @@ Environment variables are used as fallbacks when flags are not provided.
 
 ### SDK backend
 
-By default the bridge runs the Claude CLI with the login of the machine. With `--backend sdk` it runs Claude Code through the official [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) and your Anthropic API key. Clients use the same endpoints and need no change.
+By default the bridge runs the Claude CLI. With `--backend sdk` it runs Claude Code through the official [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) instead, with the same Claude Code subscription login and the same API for clients.
 
 ```bash
 make build sdk-host        # sdk-host installs the SDK with its own Claude Code (Node 20+)
-ANTHROPIC_API_KEY=sk-ant-api03-... ./build/ccbridge --backend sdk
+./build/ccbridge --backend sdk
 ```
+
+Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). The SDK sessions use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
 
 | | `cli` | `sdk` |
 |---|---|---|
-| Billing | the machine's Claude login | the API key |
+| Billing | the machine's Claude subscription login | the same login |
+| Identity | `claude -p` | Claude Desktop (`claude-desktop` in the SDK's User-Agent) |
+| Tool calls between turns | the same process | the same process |
 | Next message of a conversation | a new process resumes the transcript | the same process continues |
-| System prompt | the client's | the client's, or Claude Code's own followed by the client's (`--system-prompt claude_code`) |
+| System prompt | the client's | Claude Code's own, then the client's; `--system-prompt client` gives the client's only |
 | Sandbox on Linux | yes | not yet: set `CC_BRIDGE_SANDBOX=off` |
 | `/usage` | the subscription's usage windows | `404` |
 
-A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude login, settings and `CLAUDE.md` files are not used. With `claude_code`, the memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
+A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude Code settings and `CLAUDE.md` files are not used (`settingSources` is off). The memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
 
 ## Project Structure
 
@@ -444,7 +446,7 @@ make test
 # Integration tests (requires authenticated Claude CLI)
 make test-integration
 
-# SDK backend: the real SDK against a local stand-in for the API (no key, no cost)
+# SDK backend: the real SDK against a local stand-in for the API (no account, no cost)
 make sdk-host test-sdk
 ```
 

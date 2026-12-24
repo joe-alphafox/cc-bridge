@@ -181,8 +181,8 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.SDK != nil {
-		// Usage windows belong to a Claude subscription.
-		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "The SDK backend uses an API key, which has no subscription usage windows")
+		// The SDK's usage API is experimental and not mapped here yet.
+		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "The SDK backend does not serve /usage yet")
 		return
 	}
 	u := s.usage

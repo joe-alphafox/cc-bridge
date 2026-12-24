@@ -36,7 +36,7 @@ test-integration:
 sdk-host:
 	cd sdk-host && npm ci --no-audit --no-fund
 
-# Test the SDK backend: the real SDK and Claude Code against a local stand-in for the API (no key, no cost)
+# Test the SDK backend: the real SDK and Claude Code against a local stand-in for the API (no account, no cost)
 test-sdk:
 	go test -tags=sdk -run TestSDK_ -v ./src/...
 

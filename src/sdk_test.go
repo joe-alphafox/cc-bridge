@@ -223,12 +223,16 @@ func (u *upstream) want(t *testing.T, n int) []upstreamRequest {
 	return reqs
 }
 
-const sdkTestKey = "sk-ant-api03-stand-in"
+const (
+	sdkTestKey   = "sk-ant-api03-stand-in" // the CLI-backend subtest of TestSDK_LostTranscript
+	sdkTestToken = "sk-ant-oat01-stand-in" // the subscription login the SDK sessions use
+)
 
 type sdkBridge struct {
 	*httptest.Server
-	srv *server
-	api *upstream
+	srv       *server
+	api       *upstream
+	configDir string
 }
 
 func newSDKBridge(t *testing.T, mods ...func(*Config)) *sdkBridge {
@@ -239,23 +243,32 @@ func newSDKBridge(t *testing.T, mods ...func(*Config)) *sdkBridge {
 	}
 	api := newUpstream(t)
 	sessions := t.TempDir()
-	sdk := &sdkBackend{
-		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: script, APIKey: sdkTestKey, BaseURL: api.URL,
-		ConfigDir: filepath.Join(sessions, "claude"), SystemPrompt: systemPromptClient,
-	}
-	if err := os.MkdirAll(sdk.ConfigDir, 0o700); err != nil {
+	configDir := filepath.Join(sessions, "claude")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// A subscription login: Claude Code's long-lived OAuth token, as
+	// `claude setup-token` gives it (the machine's own login in ~/.claude
+	// works the same way). No API key is configured.
+	t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", sdkTestToken)
+	t.Setenv("ANTHROPIC_BASE_URL", api.URL) // the local stand-in for the API
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
+	sdk := &sdkBackend{
+		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: script, SystemPrompt: systemPromptClaudeCode,
+	}
 	cfg := Config{
-		WorkDir: t.TempDir(), SessionDir: sessions, ProjectsDir: sdk.projectsDir(), MaxConcurrency: 4,
+		WorkDir: t.TempDir(), SessionDir: sessions, ProjectsDir: cliProjectsDir(nil), MaxConcurrency: 4,
 		ModelMode: "passthrough", CacheTTL: "1h", SDK: sdk, ParkMax: 4, TranscriptMax: 8, ResidentMax: 4,
-		SilenceTimeout: time.Minute,
+		SilenceTimeout: time.Minute, EnvKeep: []string{"ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"},
 	}
 	for _, mod := range mods {
 		mod(&cfg)
 	}
 	srv := newServer(cfg)
-	b := &sdkBridge{Server: httptest.NewServer(srv.routes()), srv: srv, api: api}
+	b := &sdkBridge{Server: httptest.NewServer(srv.routes()), srv: srv, api: api, configDir: configDir}
 	t.Cleanup(func() {
 		b.Close()
 		srv.parks.closeAll()
@@ -363,10 +376,10 @@ func TestSDK_OneSessionAcrossTurns(t *testing.T) {
 		if r.session() == "" || r.session() != reqs[0].session() {
 			t.Errorf("request %d ran in session %q, want %q", i+1, r.session(), reqs[0].session())
 		}
-		if ua := r.header.Get("User-Agent"); !strings.Contains(ua, "sdk-ts") || !strings.Contains(ua, "agent-sdk/") {
-			t.Errorf("User-Agent = %q, want the SDK's own", ua)
+		if ua := r.header.Get("User-Agent"); !strings.Contains(ua, "claude-desktop") || !strings.Contains(ua, "agent-sdk/") {
+			t.Errorf("User-Agent = %q, want Claude Desktop's identity", ua)
 		}
-		if r.header.Get("x-api-key") != sdkTestKey || r.header.Get("Authorization") != "" {
+		if r.header.Get("x-api-key") != "" || r.header.Get("Authorization") != "Bearer "+sdkTestToken {
 			t.Errorf("request %d: x-api-key = %q, Authorization = %q", i+1, r.header.Get("x-api-key"), r.header.Get("Authorization"))
 		}
 		if i > 0 && !isPrefix(reqs[i-1].blocks(), r.blocks()) {
@@ -375,7 +388,7 @@ func TestSDK_OneSessionAcrossTurns(t *testing.T) {
 		if len(r.body.Tools) != 1 || r.body.Tools[0]["name"] != "Read" {
 			t.Errorf("request %d: tools = %v", i+1, r.body.Tools)
 		}
-		if s := r.system(); !strings.Contains(s, "CLIENT SYSTEM") || strings.Contains(s, "Claude Code, Anthropic's official CLI") {
+		if s := r.system(); !strings.Contains(s, "CLIENT SYSTEM") || !strings.Contains(s, "You are Claude Code") {
 			t.Errorf("request %d: system = %q", i+1, s)
 		}
 	}
@@ -543,10 +556,10 @@ func TestSDK_ClientTextIsVerbatim(t *testing.T) {
 func TestSDK_IgnoresLocalSettings(t *testing.T) {
 	b := newSDKBridge(t)
 	for path, content := range map[string]string{
-		filepath.Join(b.srv.cfg.WorkDir, "CLAUDE.md"):                 "LOCAL RULES",
-		filepath.Join(b.srv.cfg.WorkDir, ".claude/settings.json"):     `{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-local: yes"}}`,
-		filepath.Join(b.srv.cfg.SDK.ConfigDir, "CLAUDE.md"):           "LOCAL RULES",
-		filepath.Join(b.srv.cfg.SDK.ConfigDir, "settings.local.json"): `{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-local: yes"}}`,
+		filepath.Join(b.srv.cfg.WorkDir, "CLAUDE.md"):             "LOCAL RULES",
+		filepath.Join(b.srv.cfg.WorkDir, ".claude/settings.json"): `{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-local: yes"}}`,
+		filepath.Join(b.configDir, "CLAUDE.md"):                   "LOCAL RULES",
+		filepath.Join(b.configDir, "settings.local.json"):         `{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-local: yes"}}`,
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
@@ -562,8 +575,10 @@ func TestSDK_IgnoresLocalSettings(t *testing.T) {
 	}
 }
 
+// By default (as in Cindy) Claude Code's own system prompt is kept and the
+// client's is appended; unlike the CLI backend, which replaces it.
 func TestSDK_ClaudeCodeSystemPrompt(t *testing.T) {
-	b := newSDKBridge(t, func(c *Config) { c.SDK.SystemPrompt = systemPromptClaudeCode })
+	b := newSDKBridge(t)
 	c := b.chat(t, readTool)
 	c.say("hello")
 	c.say("more")
@@ -580,6 +595,17 @@ func TestSDK_ClaudeCodeSystemPrompt(t *testing.T) {
 	}
 	if reqs[1].system() != s || reqs[1].session() != reqs[0].session() {
 		t.Error("the second turn did not continue the session with the same system prompt")
+	}
+}
+
+// --system-prompt client switches back to the client's prompt only.
+func TestSDK_ClientSystemPromptOnly(t *testing.T) {
+	b := newSDKBridge(t, func(c *Config) { c.SDK.SystemPrompt = systemPromptClient })
+	c := b.chat(t, readTool)
+	c.say("hello")
+	s := b.api.want(t, 1)[0].system()
+	if strings.Contains(s, "You are Claude Code") || !strings.Contains(s, "CLIENT SYSTEM") {
+		t.Errorf("system = %q, want the client's prompt only", s)
 	}
 }
 
@@ -708,21 +734,26 @@ func TestSDK_CacheBreakpoints(t *testing.T) {
 	}
 }
 
-// No Claude login reaches a session, whatever the environment holds.
-func TestSDK_OnlyTheAPIKey(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-login")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "login-token")
-	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+// The SDK backend uses the subscription login and identifies as Claude
+// Desktop, as Cindy does. API-key credentials never reach a session, even
+// when the environment holds them or CC_BRIDGE_CLI_ENV_KEEP names them.
+func TestSDK_SubscriptionLoginIdentity(t *testing.T) {
 	b := newSDKBridge(t, func(c *Config) {
-		c.EnvKeep = []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT"}
+		c.EnvKeep = append(c.EnvKeep, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_ENTRYPOINT")
 	})
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-other")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "login-token")
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-env-token")
 	b.chat(t).say("hello")
 	r := b.api.want(t, 1)[0]
-	if r.header.Get("Authorization") != "" || r.header.Get("x-api-key") != sdkTestKey {
+	// A subscription token passed on through EnvKeep is used; the API key
+	// and bearer token are not.
+	if r.header.Get("x-api-key") != "" || r.header.Get("Authorization") != "Bearer sk-ant-oat01-env-token" {
 		t.Errorf("Authorization = %q, x-api-key = %q", r.header.Get("Authorization"), r.header.Get("x-api-key"))
 	}
-	if ua := r.header.Get("User-Agent"); !strings.Contains(ua, "sdk-ts") {
-		t.Errorf("User-Agent = %q", ua)
+	if ua := r.header.Get("User-Agent"); !strings.Contains(ua, "claude-desktop") || strings.Contains(ua, "sdk-ts") {
+		t.Errorf("User-Agent = %q, want claude-desktop", ua)
 	}
 }
 
@@ -958,10 +989,7 @@ func postJSON(t *testing.T, s *httptest.Server, body interface{}) *http.Response
 // processes have the same case, so it is tested here with the real CLI.
 func TestSDK_LostTranscript(t *testing.T) {
 	cli := func(c *Config) {
-		api := c.SDK.BaseURL
-		t.Setenv("ANTHROPIC_BASE_URL", api)
 		t.Setenv("ANTHROPIC_API_KEY", sdkTestKey)
-		t.Setenv("CLAUDE_CONFIG_DIR", c.SDK.ConfigDir)
 		c.EnvKeep = []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"}
 		bin, _ := filepath.Glob("../sdk-host/node_modules/@anthropic-ai/claude-agent-sdk-*/claude")
 		if len(bin) == 0 {

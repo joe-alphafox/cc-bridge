@@ -249,7 +249,9 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if s.transcripts.enabled() && !opts.schemaMode {
 		tr = &transcriptTicket{model: spec.Model, nativeTools: tools != nil, messages: messages}
 		if s.cfg.SDK != nil {
-			tr.system = spec.System
+			// The prompt mode decides what the session records as its system
+			// prompt, so a conversation in another mode is another one.
+			tr.system = s.cfg.SDK.SystemPrompt + "\x00" + spec.System
 		}
 		spec.Persist = true
 		if n := len(messages); n >= 2 && messages[n-2].Role == "assistant" {

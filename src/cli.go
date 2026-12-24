@@ -637,11 +637,16 @@ func (p *cliProcess) next() (cliLine, error) {
 							APIKeySource string   `json:"apiKeySource"`
 						}
 						if json.Unmarshal(raw, &init) == nil {
-							if p.sdk != nil && init.APIKeySource != "ANTHROPIC_API_KEY" {
-								log.Printf("SDK session uses credential %q instead of ANTHROPIC_API_KEY, stopping it", init.APIKeySource)
+							// The SDK backend is for the subscription login:
+							// apiKeySource is "none" for OAuth (or the legacy
+							// "oauth"). API-key logins would otherwise run
+							// with Claude Desktop's identity.
+							if p.sdk != nil && !isSubscriptionCredential(init.APIKeySource) {
+								log.Printf("SDK session uses credential %q instead of the subscription login, stopping it", init.APIKeySource)
 								p.kill()
-								return cliLine{}, errWrongCredential
+								return cliLine{}, errSubscriptionLogin
 							}
+							debugLog("Session %s credential source: %q", init.SessionID, init.APIKeySource)
 							p.initTools = init.Tools
 							if init.SessionID != "" {
 								p.sessionID = init.SessionID
@@ -693,8 +698,18 @@ func (p *cliProcess) initResponse(line cliLine) bool {
 	return true
 }
 
-// errWrongCredential stops an SDK session that did not take the API key.
-var errWrongCredential = errors.New("the session does not use the configured API key")
+// isSubscriptionCredential reports whether the API credential an SDK session
+// reported in its init line is the Claude Code subscription login. An OAuth
+// login reports "none"; "oauth" is a legacy value. API keys, apiKeyHelper and
+// /login managed keys report something else.
+func isSubscriptionCredential(apiKeySource string) bool {
+	return apiKeySource == "none" || apiKeySource == "oauth"
+}
+
+// errSubscriptionLogin stops an SDK session that authenticates with an API
+// key: the SDK backend runs with the subscription login and claude-desktop's
+// identity, as the CLI backend does with the machine's login.
+var errSubscriptionLogin = errors.New("the SDK backend needs the Claude Code subscription login; API key credentials are not accepted")
 
 // wait waits for the process to exit (idempotent) and returns its error.
 func (p *cliProcess) wait() error {

@@ -25,12 +25,13 @@ import (
 // after startCLI (relay, tool calls, errors, transcripts) is shared with the
 // CLI backend. What differs:
 //
-//   - Sessions authenticate with ANTHROPIC_API_KEY, in a config directory of
-//     the bridge process: no Claude login of this machine is ever used.
-//   - Claude Code identifies itself as the SDK does by default (sdk-ts).
+//   - Sessions authenticate with the machine's Claude Code subscription login,
+//     like the CLI backend, and identify themselves as Claude Desktop
+//     (CLAUDE_CODE_ENTRYPOINT=claude-desktop), as Cindy does. API keys and
+//     bearer tokens never reach a session: this backend is for subscriptions.
 //   - A session stays alive across user turns (resident.go).
-//   - The system prompt can be Claude Code's own, with the client's appended
-//     (CC_BRIDGE_SYSTEM_PROMPT=claude_code).
+//   - Claude Code's own system prompt is kept and the client's is appended;
+//     CC_BRIDGE_SYSTEM_PROMPT=client gives the client's prompt only.
 
 const (
 	backendCLI = "cli"
@@ -38,17 +39,34 @@ const (
 
 	systemPromptClient     = "client"      // the client's system prompt only
 	systemPromptClaudeCode = "claude_code" // Claude Code's own, the client's appended
+
+	// sdkEntrypoint is what Claude Code reports itself as (in its User-Agent,
+	// for example). Cindy runs the SDK this way; the SDK's default is sdk-ts.
+	sdkEntrypoint = "claude-desktop"
 )
 
 // sdkHostStartTimeout bounds the wait for the host process to load the SDK.
 const sdkHostStartTimeout = 30 * time.Second
 
 // sdkBlockedEnv never reaches a session, not even through
-// CC_BRIDGE_CLI_ENV_KEEP: other credentials, and the variables that say what
-// Claude Code runs as and where it keeps its state.
+// CC_BRIDGE_CLI_ENV_KEEP: credential types that are not the subscription
+// login, third-party model providers, and the identity the bridge sets
+// itself. CLAUDE_CONFIG_DIR (where the login lives) and CLAUDE_CODE_OAUTH_TOKEN
+// (a subscription token) may pass, the latter through CC_BRIDGE_CLI_ENV_KEEP
+// like the CLI backend.
 var sdkBlockedEnv = map[string]bool{
-	"ANTHROPIC_AUTH_TOKEN": true, "CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": true,
-	"CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CONFIG_DIR": true, "ANTHROPIC_API_KEY": true, "ANTHROPIC_BASE_URL": true,
+	"ANTHROPIC_API_KEY": true, "ANTHROPIC_AUTH_TOKEN": true,
+	"ANTHROPIC_FOUNDRY_API_KEY": true, "ANTHROPIC_FOUNDRY_AUTH_TOKEN": true,
+	"ANTHROPIC_AWS_API_KEY": true, "AWS_BEARER_TOKEN_BEDROCK": true,
+	"ANTHROPIC_CUSTOM_HEADERS": true, "ANTHROPIC_UNIX_SOCKET": true,
+	"CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR": true, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": true,
+	"CLAUDE_CODE_OAUTH_REFRESH_TOKEN": true,
+	"CLAUDE_CODE_USE_BEDROCK":         true, "CLAUDE_CODE_USE_VERTEX": true,
+	"CLAUDE_CODE_USE_FOUNDRY": true, "CLAUDE_CODE_USE_MANTLE": true,
+	"CLAUDE_CODE_USE_GATEWAY": true, "CLAUDE_CODE_USE_ANTHROPIC_AWS": true,
+	"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": true,
+	"CLAUDE_CODE_ENTRYPOINT":                 true, "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": true,
+	"CLAUDE_SECURESTORAGE_CONFIG_DIR": true,
 }
 
 // sdkBackend holds the SDK backend's settings and its host process.
@@ -56,51 +74,39 @@ type sdkBackend struct {
 	Node         string // Node executable
 	Script       string // sdk-host/host.mjs
 	Executable   string // Claude Code executable ("": the one the SDK ships)
-	APIKey       string
-	BaseURL      string // "" for the API's own
-	ConfigDir    string // CLAUDE_CONFIG_DIR of the sessions
 	SystemPrompt string // systemPromptClient or systemPromptClaudeCode
 
 	mu   sync.Mutex
 	proc *sdkHostProc // nil until started, and after it died
 }
 
-// checkSDKKey refuses a credential the SDK backend must not use.
-func checkSDKKey(key string) error {
-	switch {
-	case key == "":
-		return errors.New("the SDK backend needs an Anthropic API key in ANTHROPIC_API_KEY")
-	case strings.HasPrefix(key, "sk-ant-oat"), strings.HasPrefix(key, "sk-ant-ort"):
-		return errors.New("ANTHROPIC_API_KEY holds a Claude login token; the SDK backend only takes an API key")
-	}
-	return nil
-}
-
 // sdkFromEnv returns the SDK backend's settings, or nil for the CLI backend.
-func sdkFromEnv(backend, systemPrompt, sessionDir string) (*sdkBackend, error) {
-	switch systemPrompt {
-	case systemPromptClient, systemPromptClaudeCode:
-	default:
+// The default system prompt mode differs: the CLI backend has always replaced
+// Claude Code's prompt with the client's, while the SDK backend keeps it (as
+// Cindy does). An explicit CC_BRIDGE_SYSTEM_PROMPT / --system-prompt wins.
+func sdkFromEnv(backend, systemPrompt string) (*sdkBackend, error) {
+	if systemPrompt != "" && systemPrompt != systemPromptClient && systemPrompt != systemPromptClaudeCode {
 		return nil, fmt.Errorf("unknown system prompt mode %q (use %s or %s)", systemPrompt, systemPromptClient, systemPromptClaudeCode)
 	}
 	switch backend {
 	case backendCLI:
+		if systemPrompt == "" {
+			systemPrompt = systemPromptClient
+		}
 		if systemPrompt != systemPromptClient {
 			return nil, fmt.Errorf("the system prompt mode %s needs the SDK backend (--backend sdk)", systemPrompt)
 		}
 		return nil, nil
 	case backendSDK:
+		if systemPrompt == "" {
+			systemPrompt = systemPromptClaudeCode
+		}
 	default:
 		return nil, fmt.Errorf("unknown backend %q (use %s or %s)", backend, backendCLI, backendSDK)
 	}
 	b := &sdkBackend{
 		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: os.Getenv("CC_BRIDGE_SDK_HOST"),
-		Executable: os.Getenv("CLAUDE_CLI_PATH"),
-		APIKey:     strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")), BaseURL: os.Getenv("ANTHROPIC_BASE_URL"),
-		ConfigDir: filepath.Join(sessionDir, "claude"), SystemPrompt: systemPrompt,
-	}
-	if err := checkSDKKey(b.APIKey); err != nil {
-		return nil, err
+		Executable: os.Getenv("CLAUDE_CLI_PATH"), SystemPrompt: systemPrompt,
 	}
 	if b.Script == "" {
 		b.Script = findSDKHost()
@@ -113,7 +119,7 @@ func sdkFromEnv(backend, systemPrompt, sessionDir string) (*sdkBackend, error) {
 		return nil, fmt.Errorf("SDK host script not found (run make sdk-host, or set CC_BRIDGE_SDK_HOST): %w", err)
 	}
 	b.Script = script
-	return b, os.MkdirAll(b.ConfigDir, 0o700)
+	return b, nil
 }
 
 // findSDKHost looks for sdk-host/host.mjs next to the executable, in the
@@ -137,14 +143,11 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// projectsDir is where Claude Code starts the transcripts of new sessions.
-func (b *sdkBackend) projectsDir() string { return filepath.Join(b.ConfigDir, "projects") }
-
 // sessionEnv is the whole environment of a session's Claude Code process.
 func (b *sdkBackend) sessionEnv(cfg Config, extra []string) map[string]string {
 	var keep []string
 	for _, k := range cfg.EnvKeep {
-		if !sdkBlockedEnv[strings.TrimSpace(k)] {
+		if k = strings.TrimSpace(k); k != "" && !sdkBlockedEnv[k] {
 			keep = append(keep, k)
 		}
 	}
@@ -154,14 +157,13 @@ func (b *sdkBackend) sessionEnv(cfg Config, extra []string) map[string]string {
 			env[name] = value
 		}
 	}
-	env["CLAUDE_CONFIG_DIR"] = b.ConfigDir
+	// Like the CLI backend: the machine's Claude Code login. CLAUDE_CONFIG_DIR,
+	// when set, is passed through by cliBaseEnv; otherwise Claude Code uses
+	// ~/.claude. No API key is set, so the subscription login is what gets used.
+	env["CLAUDE_CODE_ENTRYPOINT"] = sdkEntrypoint
 	// Claude Code's own system prompt would ask the model to keep memory files
 	// in a directory of this machine, with the client's Write tool.
 	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	env["ANTHROPIC_API_KEY"] = b.APIKey
-	if b.BaseURL != "" {
-		env["ANTHROPIC_BASE_URL"] = b.BaseURL
-	}
 	if cfg.CacheTTL != "" && cfg.CacheTTL != "auto" {
 		env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = cfg.CacheTTL
 	}

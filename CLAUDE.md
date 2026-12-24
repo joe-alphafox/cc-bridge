@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**CC-Bridge** is a small Go HTTP server that exposes an Anthropic Messages API (`POST /v1/messages`) and answers each request by running the official Claude Code CLI in print mode (`claude -p`). The CLI handles authentication. With `--backend sdk` the Claude Agent SDK runs Claude Code instead, with an API key (see SDK backend).
+**CC-Bridge** is a small Go HTTP server that exposes an Anthropic Messages API (`POST /v1/messages`) and answers each request by running the official Claude Code CLI in print mode (`claude -p`). The CLI handles authentication. With `--backend sdk` the Claude Agent SDK runs Claude Code instead, with the same subscription login and identity `claude-desktop` (see SDK backend).
 
 ## Quick Start
 
@@ -90,8 +90,9 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 - **Security**: default bind `127.0.0.1`; non-loopback requires `--api-key` unless `--allow-unauthenticated`. Request bodies are capped at 100 MB. At most `--max-concurrency` CLI processes run; the CLI is cancelled (SIGTERM) when the client of the request driving it disconnects.
 
 - **SDK backend** (`sdkhost.go`, `sdk-host/host.mjs`, `CC_BRIDGE_BACKEND=sdk`): the bridge starts one Node process, the SDK host, which runs one Agent SDK `query()` per conversation and exchanges JSON lines with the bridge. The SDK's messages are the CLI's stream-json lines, so `startCLI` returns a `cliProcess` whose lines come from an `sdkSession`, and relay, parking, transcripts and errors are shared. Rules:
-  - Credentials: only `ANTHROPIC_API_KEY`. `checkSDKKey` refuses a login token, `sdkBlockedEnv` cannot be passed through `CC_BRIDGE_CLI_ENV_KEEP`, `CLAUDE_CONFIG_DIR` is a private directory of the bridge process, and `next` stops a session whose init line reports another `apiKeySource`. Anthropic does not allow serving others through a subscription login.
-  - Identity: Claude Code reports the SDK's default (`sdk-ts`). Never set `CLAUDE_CODE_ENTRYPOINT` to another product's name.
+  - Credentials: the machine's Claude Code subscription login, as in the CLI backend. Sessions inherit `CLAUDE_CONFIG_DIR` (or use `~/.claude`) and no API key is set. The CLI writes its transcripts under that config dir's `projects`; for the SDK backend `Config.ProjectsDir` is `cliProjectsDir(nil)` (the CLI backend's sandbox uses its instance dir). `sdkBlockedEnv` keeps API-key credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, helper/file-descriptor credentials), third-party provider switches (Bedrock, Vertex, Foundry, ...) and the identity out even through `CC_BRIDGE_CLI_ENV_KEEP`; `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` subscription token) and `ANTHROPIC_BASE_URL` (for a stand-in or proxy) may pass that way. `next` checks the init line's `apiKeySource`: only "none" (OAuth; also the legacy "oauth") is the subscription login — a session that reports an API key or `apiKeyHelper` is stopped, so a non-subscription login cannot run as `claude-desktop`.
+  - Identity: Claude Code reports itself as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does; the SDK's default would be `sdk-ts`. The bridge sets it after merging the environment, so `CC_BRIDGE_CLI_ENV_KEEP` cannot change it.
+  - System prompt: by default Claude Code's own prompt is kept and the client's is appended (`--system-prompt claude_code`, a preset with `append`), as Cindy does. `--system-prompt client` gives the client's only, as the CLI backend always does. The mode is part of the SDK transcript's conversation key alongside the system prompt: an SDK session's transcript records the prompt it was started with.
   - `verbatimPrompts` stays on. Without it Claude Code attaches the bridge machine's file for an `@/path` in the client's text and runs `/compact`.
   - `CLAUDE_CODE_DISABLE_AUTO_MEMORY` stays set. Claude Code's own system prompt otherwise asks the model to write memory files to a directory of the bridge machine with the client's Write tool.
 - **Resident sessions** (`resident.go`, SDK backend, `CC_BRIDGE_RESIDENT_MAX` default 8, `0` off; `CC_BRIDGE_RESIDENT_TTL` default 10m): after `end_turn` or `stop_sequence` the process waits for the next user message. `take` matches the conversation key (which includes the system prompt in this backend, because a resumed session keeps the prompt recorded in its transcript) and `residentSettings` (effort, thinking display, `max_tokens`, tools). With other settings the transcript is resumed in a new process and the old one stopped first: two processes must not write to one transcript. A process that called the model by itself after its reply is not reused (`idle`). Full pool: runs that answered a single turn go first, then the least recently used. Between tool calls the process is in the park pool. A waiting process, resident or parked, whose transcript was dropped meanwhile writes a new file without the conversation's beginning: `transcriptTicket.lost` keeps that file from ever being resumed. Tool-less requests whose single message has several blocks still get `clientPrefixMarker` and are one-shot: in a second turn it would be a fifth breakpoint.
@@ -100,7 +101,7 @@ One request = one CLI process = one assistant message. The bridge stops (SIGKILL
 
 ```bash
 make test               # unit tests; uses src/testdata/fake-claude.sh, no CLI or quota needed
-make sdk-host test-sdk  # SDK backend: real SDK and Claude Code, local stand-in for the API, no key or quota needed
+make sdk-host test-sdk  # SDK backend: real SDK and Claude Code, local stand-in for the API, no account or quota needed
 make test-integration   # real CLI, spends a little quota (CC_BRIDGE_TEST_MODEL, default haiku)
 ```
 
@@ -112,6 +113,8 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
   --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config \
   --disable-slash-commands --safe-mode --no-session-persistence --permission-mode dontAsk
 ```
+
+The SDK tests (`-tags sdk`) run the real SDK against a local stand-in and use a subscription token (`CLAUDE_CODE_OAUTH_TOKEN` through `EnvKeep`). The default config-dir OAuth login uses the same session environment without the token; the suite does not exercise it, because a fake login in a temp config dir is validated against the real API and may be refreshed or discarded. The fake SDK host (`resident_test.go`) covers the init line: only `apiKeySource` "none"/"oauth" is accepted.
 
 ## Configuration
 
@@ -141,10 +144,8 @@ echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"
 | `CC_BRIDGE_PARK_TTL` | `10m` | How long a parked CLI waits for the tool results |
 | `CC_BRIDGE_TRANSCRIPT_MAX` | `64` | Most CLI transcripts kept for the next request of their conversation (`0`: transcript reuse off, `--no-session-persistence`) |
 | `CC_BRIDGE_TRANSCRIPT_TTL` | `1h` | How long a kept transcript waits for that request |
-| `--backend` / `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI with the machine's login; `sdk`: run Claude Code through the Claude Agent SDK with `ANTHROPIC_API_KEY` |
-| `--system-prompt` / `CC_BRIDGE_SYSTEM_PROMPT` | `client` | SDK backend. `client`: only the client's system prompt; `claude_code`: Claude Code's own, then the client's |
-| `ANTHROPIC_API_KEY` | none | SDK backend: the API key (required; a Claude login token is refused) |
-| `ANTHROPIC_BASE_URL` | the API's | SDK backend: another API endpoint |
+| `--backend` / `CC_BRIDGE_BACKEND` | `cli` | `cli`: run the Claude CLI; `sdk`: run Claude Code through the Claude Agent SDK. Both use the machine's Claude Code subscription login |
+| `--system-prompt` / `CC_BRIDGE_SYSTEM_PROMPT` | `claude_code` (SDK) | SDK backend: `claude_code` (Claude Code's own prompt, then the client's) or `client` (the client's only); the CLI backend always uses the client's. `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` never reach a session; `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_BASE_URL` may pass through `CC_BRIDGE_CLI_ENV_KEEP` |
 | `CC_BRIDGE_RESIDENT_MAX` | `8` | SDK backend: most Claude Code processes kept between user messages (`0`: off), about 200 MB of memory each |
 | `CC_BRIDGE_RESIDENT_TTL` | `10m` | SDK backend: how long such a process waits for the next message |
 | `CC_BRIDGE_SDK_HOST` | `sdk-host/host.mjs` | SDK backend: the host script, searched next to the binary, one directory above it and in the working directory |

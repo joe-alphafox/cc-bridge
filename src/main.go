@@ -25,8 +25,8 @@ func main() {
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
 	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: bwrap (bubblewrap, Linux) or off (default: bwrap on Linux, off elsewhere; env CC_BRIDGE_SANDBOX)")
-	backendFlag := flag.String("backend", "", "How to run Claude Code: cli (default; the machine's Claude login) or sdk (the Claude Agent SDK, with ANTHROPIC_API_KEY; env CC_BRIDGE_BACKEND)")
-	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: client (default; only the client's system prompt) or claude_code (Claude Code's own, followed by the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
+	backendFlag := flag.String("backend", "", "How to run Claude Code: cli (default; the Claude CLI) or sdk (the Claude Agent SDK); both use the machine's subscription login (env CC_BRIDGE_BACKEND)")
+	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: claude_code (default; Claude Code's own system prompt, then the client's) or client (only the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
 	checkFlag := flag.Bool("check", false, "Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -64,8 +64,8 @@ func main() {
 	defer removeInstance(instanceDir)
 
 	backend := firstNonEmpty(*backendFlag, os.Getenv("CC_BRIDGE_BACKEND"), backendCLI)
-	systemPrompt := firstNonEmpty(*systemPromptFlag, os.Getenv("CC_BRIDGE_SYSTEM_PROMPT"), systemPromptClient)
-	sdk, err := sdkFromEnv(backend, systemPrompt, sessionDir)
+	systemPrompt := firstNonEmpty(*systemPromptFlag, os.Getenv("CC_BRIDGE_SYSTEM_PROMPT"))
+	sdk, err := sdkFromEnv(backend, systemPrompt)
 	if err != nil {
 		removeInstance(instanceDir)
 		log.Fatal(err)
@@ -116,9 +116,6 @@ func main() {
 	}
 
 	projectsDir := cliProjectsDir(sb)
-	if sdk != nil {
-		projectsDir = sdk.projectsDir()
-	}
 	srv := newServer(Config{
 		CLIPath:        cliPath,
 		CLITimeout:     getEnvDuration("CLAUDE_CLI_TIMEOUT", 0),
@@ -182,7 +179,7 @@ func main() {
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
 	if sdk != nil {
-		log.Printf("Backend: Claude Agent SDK with an API key (system prompt: %s)", sdk.SystemPrompt)
+		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s (system prompt: %s)", sdkEntrypoint, sdk.SystemPrompt)
 		if srv.residents.enabled() {
 			log.Printf("Resident sessions: up to %d wait %v for the next user message", srv.cfg.ResidentMax, srv.residents.ttl)
 		} else {

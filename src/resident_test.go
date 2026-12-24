@@ -92,14 +92,14 @@ func newFakeSDK(t *testing.T, keySource string, mods ...func(*Config)) *fakeCLI 
 	t.Helper()
 	dir := t.TempDir()
 	node := filepath.Join(dir, "node")
-	script := fmt.Sprintf("#!/bin/sh\n%s=%s exec '%s'\n", fakeHostEnv, keySource, os.Args[0])
+	script := fmt.Sprintf("#!/bin/sh\n%s=%q exec '%s'\n", fakeHostEnv, keySource, os.Args[0])
 	if err := os.WriteFile(node, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sdk := &sdkBackend{Node: node, Script: filepath.Join(dir, "host.mjs"), APIKey: "key", ConfigDir: dir, SystemPrompt: systemPromptClient}
+	sdk := &sdkBackend{Node: node, Script: filepath.Join(dir, "host.mjs"), SystemPrompt: systemPromptClaudeCode}
 	t.Cleanup(sdk.stop)
 	return newFakeCLI(t, "text.jsonl", append([]func(*Config){func(c *Config) {
-		c.SDK, c.ProjectsDir = sdk, sdk.projectsDir()
+		c.SDK, c.ProjectsDir = sdk, filepath.Join(dir, "projects")
 		c.TranscriptMax, c.TranscriptFlush, c.ResidentMax = 8, 100*time.Millisecond, 2
 	}}, mods...)...)
 }
@@ -135,7 +135,7 @@ func TestResident_ContinuesOnlyItsOwnConversation(t *testing.T) {
 		"structured output": {`,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}`, []string{"a", "1.1", "b", "1.2", "c"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newFakeSDK(t, "ANTHROPIC_API_KEY")
+			f := newFakeSDK(t, "none")
 			talk(t, f, "", "a")
 			if got := talk(t, f, "", "a", "1.1", "b"); got != "1.2" {
 				t.Fatalf("second turn answered by %s, want the first session", got)
@@ -156,7 +156,7 @@ func TestResident_ContinuesOnlyItsOwnConversation(t *testing.T) {
 }
 
 func TestResident_LostSessionIsReplaced(t *testing.T) {
-	f := newFakeSDK(t, "ANTHROPIC_API_KEY")
+	f := newFakeSDK(t, "none")
 	talk(t, f, "", "a")
 	// The session dies on this message, and so does the one that replaces it.
 	resp := f.post(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"1.1"},{"role":"user","content":"DIE"}]}`)
@@ -176,7 +176,7 @@ func TestResident_ChangedToolsNeedAnotherProcess(t *testing.T) {
 		`,"tools":[` + one + `,{"name":"u","input_schema":{"type":"object"}}]`:       "2.1",
 		`,"tools":[{"name":"t","description":"d","input_schema":{"type":"object"}}]`: "2.1",
 	} {
-		f := newFakeSDK(t, "ANTHROPIC_API_KEY")
+		f := newFakeSDK(t, "none")
 		talk(t, f, `,"tools":[`+one+`]`, "a")
 		if got := talk(t, f, extra, "a", "1.1", "b"); got != want {
 			t.Errorf("%s: answered by %s, want %s", extra, got, want)
@@ -187,7 +187,7 @@ func TestResident_ChangedToolsNeedAnotherProcess(t *testing.T) {
 // A process that calls the model by itself no longer holds what the client
 // sent and got.
 func TestResident_SelfActingSessionIsNotReused(t *testing.T) {
-	f := newFakeSDK(t, "ANTHROPIC_API_KEY")
+	f := newFakeSDK(t, "none")
 	talk(t, f, "", "BACKGROUND")
 	time.Sleep(200 * time.Millisecond)
 	if got := talk(t, f, "", "BACKGROUND", "1.1", "b"); got != "2.1" {
@@ -196,7 +196,7 @@ func TestResident_SelfActingSessionIsNotReused(t *testing.T) {
 }
 
 func TestResident_OffAndCLIBackend(t *testing.T) {
-	f := newFakeSDK(t, "ANTHROPIC_API_KEY", func(c *Config) { c.ResidentMax = 0 })
+	f := newFakeSDK(t, "none", func(c *Config) { c.ResidentMax = 0 })
 	talk(t, f, "", "a")
 	if got := talk(t, f, "", "a", "1.1", "b"); got != "2.1" {
 		t.Errorf("answered by %s with resident sessions off", got)
@@ -206,16 +206,27 @@ func TestResident_OffAndCLIBackend(t *testing.T) {
 	}
 }
 
-// A session that authenticated with anything but the API key is stopped
-// before its reply reaches the client.
-func TestSDK_RefusesOtherCredentials(t *testing.T) {
+// The subscription login (no API key: apiKeySource "none") is what the SDK
+// backend expects; a session that reports it is accepted.
+func TestSDK_SubscriptionLoginAccepted(t *testing.T) {
 	for _, source := range []string{"none", "oauth"} {
+		f := newFakeSDK(t, source)
+		if got := talk(t, f, "", "a"); got != "1.1" {
+			t.Errorf("%s: reply = %q, want the session's answer", source, got)
+		}
+	}
+}
+
+// The SDK backend is for the subscription login. A session whose init line
+// reports an API key (apiKeyHelper, a /login managed key, ...) is stopped.
+func TestSDK_RefusesAPIKeyLogin(t *testing.T) {
+	for _, source := range []string{"ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"} {
 		f := newFakeSDK(t, source)
 		resp := f.post(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"a"}]}`)
 		var body ErrorResponse
 		json.NewDecoder(resp.Body).Decode(&body)
 		resp.Body.Close()
-		if resp.StatusCode != 500 || body.Error.Type != "api_error" {
+		if resp.StatusCode != 500 || body.Error.Type != "api_error" || !strings.Contains(body.Error.Message, "subscription login") {
 			t.Errorf("%s: status = %d, error = %+v", source, resp.StatusCode, body.Error)
 		}
 	}
@@ -223,19 +234,39 @@ func TestSDK_RefusesOtherCredentials(t *testing.T) {
 
 func TestSDK_SessionEnv(t *testing.T) {
 	for k, v := range map[string]string{
-		"CLAUDE_CODE_OAUTH_TOKEN": "login", "ANTHROPIC_AUTH_TOKEN": "login", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
-		"CLAUDE_CONFIG_DIR": "/home/user/.claude", "ANTHROPIC_API_KEY": "other", "KEEP_ME": "yes",
+		"CLAUDE_CODE_OAUTH_TOKEN": "login", "ANTHROPIC_AUTH_TOKEN": "login", "CLAUDE_CODE_ENTRYPOINT": "cli",
+		"CLAUDE_CONFIG_DIR": "/home/user/.claude", "ANTHROPIC_API_KEY": "other", "ANTHROPIC_BASE_URL": "https://proxy.example",
+		"CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_CUSTOM_HEADERS": "x-api-key: nope", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/elsewhere",
+		"KEEP_ME": "yes",
 	} {
 		t.Setenv(k, v)
 	}
-	b := &sdkBackend{APIKey: "key", ConfigDir: "/private/config"}
-	env := b.sessionEnv(Config{EnvKeep: []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "KEEP_ME"}}, nil)
+	b := &sdkBackend{SystemPrompt: systemPromptClaudeCode}
+	env := b.sessionEnv(Config{EnvKeep: []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
+		"CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "KEEP_ME",
+		"CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_SECURESTORAGE_CONFIG_DIR"}}, nil)
 	for k, want := range map[string]string{
-		"CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_ENTRYPOINT": "",
-		"CLAUDE_CONFIG_DIR": "/private/config", "ANTHROPIC_API_KEY": "key", "KEEP_ME": "yes",
+		// A subscription token and the config dir where the login lives pass.
+		"CLAUDE_CODE_OAUTH_TOKEN": "login", "CLAUDE_CONFIG_DIR": "/home/user/.claude",
+		// API keys, other providers and the identity do not.
+		"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
+		"CLAUDE_CODE_USE_BEDROCK": "", "ANTHROPIC_CUSTOM_HEADERS": "", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+		"ANTHROPIC_BASE_URL": "https://proxy.example", "KEEP_ME": "yes",
+		"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
 	} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
+		}
+	}
+	// Without CC_BRIDGE_CLI_ENV_KEEP the login token and the endpoint are
+	// stripped, as for the CLI backend; the login in the config dir remains.
+	env = b.sessionEnv(Config{}, nil)
+	for k, want := range map[string]string{
+		"CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": "", "ANTHROPIC_API_KEY": "",
+		"CLAUDE_CONFIG_DIR": "/home/user/.claude", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
+	} {
+		if env[k] != want {
+			t.Errorf("without EnvKeep: %s = %q, want %q", k, env[k], want)
 		}
 	}
 }
@@ -246,28 +277,30 @@ func TestSDKFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CC_BRIDGE_SDK_HOST", script)
-	for _, tc := range []struct{ backend, prompt, key, err string }{
-		{"cli", "client", "", ""},
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x") // not used by the SDK backend
+	for _, tc := range []struct{ backend, prompt, wantPrompt, err string }{
+		{"cli", "", systemPromptClient, ""},
+		{"cli", "client", systemPromptClient, ""},
 		{"cli", "claude_code", "", "needs the SDK backend"},
-		{"sdk", "client", "sk-ant-api03-x", ""},
-		{"sdk", "claude_code", "sk-ant-api03-x", ""},
-		{"sdk", "client", " ", "needs an Anthropic API key"},
-		{"sdk", "client", "sk-ant-oat01-x", "only takes an API key"},
-		{"sdk", "mine", "sk-ant-api03-x", "unknown system prompt"},
-		{"SDK", "client", "sk-ant-api03-x", "unknown backend"},
+		{"sdk", "", systemPromptClaudeCode, ""},
+		{"sdk", "client", systemPromptClient, ""},
+		{"sdk", "claude_code", systemPromptClaudeCode, ""},
+		{"sdk", "mine", "", "unknown system prompt"},
+		{"SDK", "", "", "unknown backend"},
 	} {
-		t.Setenv("ANTHROPIC_API_KEY", tc.key)
-		sdk, err := sdkFromEnv(tc.backend, tc.prompt, t.TempDir())
+		sdk, err := sdkFromEnv(tc.backend, tc.prompt)
 		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%+v: err = %v", tc, err)
 		}
 		if err == nil && (sdk != nil) != (tc.backend == "sdk") {
 			t.Errorf("%+v: backend = %+v", tc, sdk)
 		}
+		if sdk != nil && sdk.SystemPrompt != tc.wantPrompt {
+			t.Errorf("%+v: system prompt = %q, want %q", tc, sdk.SystemPrompt, tc.wantPrompt)
+		}
 	}
-	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
 	t.Setenv("CC_BRIDGE_SDK_HOST", script+".missing")
-	if _, err := sdkFromEnv("sdk", "client", t.TempDir()); err == nil || !strings.Contains(err.Error(), "make sdk-host") {
+	if _, err := sdkFromEnv("sdk", ""); err == nil || !strings.Contains(err.Error(), "make sdk-host") {
 		t.Errorf("missing host script: err = %v", err)
 	}
 }

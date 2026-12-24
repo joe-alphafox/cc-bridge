@@ -371,7 +371,7 @@ func TestPark_LostTranscriptIsNotResumed(t *testing.T) {
 
 			decodeMessage(t, f.post(request(parkFirst)))
 			waitStored(t, f, 1)
-			f.server.transcripts.add("another conversation", "") // evicts it
+			f.server.transcripts.add("another conversation", "", nil) // evicts it
 			waitNoFiles("after the eviction")
 
 			followUp := request(parkFollowUp(false, question, parkResults))
