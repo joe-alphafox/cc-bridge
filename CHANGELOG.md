@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.4
+
+### Fixed
+- Every request failed with `failed to start Claude CLI (claude): chdir <tmp>/ccbridge-<uid>/work: no such file or directory` ten days after the bridge was installed, until it was restarted. systemd-tmpfiles removes entries of `/tmp` unchanged for 10 days, and the CLI's shared working directory never changes; `/health` stayed 200, so a relay kept sending requests. On a five-host pool set up within three days, the hosts failed one after another at their daily cleanup and the whole pool stopped serving for about four and a half hours. The working directory and the session directory are now created before use.
+- 0.13.3 did not help Claude Code's auto-mode permission check: on the fleet its requests still read only the system prompt. The check ends its message with fixed closing blocks and inserts each new part of the conversation before them, so the breakpoint on the last block ended an entry no later request shares. The breakpoint now goes on the last block the client marked with `cache_control` (the check marks the end of the conversation), else on the last block. Measured with the real shape through the CLI: about 19k tokens read and 930 written per request, against nothing read and 20k written.
+
+### Changed
+- `CC_BRIDGE_TRACE` also logs, without content, each request's top-level fields, its output format, where the client put `cache_control`, a hash and text length per block of the last message, and whether the bridge added its cache breakpoint (or which condition stopped it).
+
 ## 0.13.3
 
 ### Fixed

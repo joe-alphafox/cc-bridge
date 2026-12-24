@@ -285,14 +285,16 @@ func prepareSession(spec *runSpec, dir, cwd string, msgs []sessionMessage, marke
 }
 
 // clientPrefixMarker returns the prompt cache breakpoint prepareSession puts
-// on the last block the client sent, before the host note and the CLI's
-// environment section that follow it. The CLI's own breakpoints are on the
-// end of the message, so an entry it writes ends with the note and the
-// environment and is never a prefix of the next request. A client that
-// resends one user message with blocks appended (Claude Code's auto-mode
-// classifier sends the conversation so far, once per tool call) therefore
-// rewrote all of it to the cache on every request; an entry at the client's
-// last block lets the next request read everything up to it.
+// on the last block the client marked with cache_control, or on its last
+// block when it marked none, before the host note and the CLI's environment
+// section that follow it. The CLI's own breakpoints are on the end of the
+// message, so an entry it writes ends with the note and the environment and
+// is never a prefix of the next request. A client that resends one growing
+// user message therefore rewrote all of it to the cache on every request.
+// Claude Code's auto-mode classifier sends the conversation so far, once per
+// tool call, followed by fixed closing blocks, and marks the last
+// conversation block itself; the next request inserts blocks before the
+// closing ones, so only an entry at the client's mark is a prefix of it.
 //
 // The API allows four breakpoints and the CLI uses up to four: two on the
 // system prompt, one on the last assistant message and one on the end of
