@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -226,4 +228,97 @@ func withoutKey(v interface{}, key string) interface{} {
 		return out
 	}
 	return v
+}
+
+// traceShape logs what traceRequest leaves out, still without content: the
+// request's top-level fields, where the client put cache_control, and for
+// the last message a hash and text length per block. Comparing the block
+// lists of two requests of a session shows whether the second extends the
+// first, which an entry at the first's last block needs to be read.
+func traceShape(r *http.Request, raw []byte) {
+	var req map[string]interface{}
+	if len(raw) == 0 || json.Unmarshal(raw, &req) != nil {
+		return
+	}
+	session := r.Header.Get("X-Claude-Code-Session-Id")
+	if len(session) > 8 {
+		session = session[:8]
+	}
+	keys := make([]string, 0, len(req))
+	for k := range req {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var marks []string
+	mark := func(where string, b interface{}) {
+		bm, _ := b.(map[string]interface{})
+		if cc, ok := bm["cache_control"].(map[string]interface{}); ok {
+			ttl, _ := cc["ttl"].(string)
+			if ttl == "" {
+				ttl = "5m"
+			}
+			marks = append(marks, where+":"+ttl)
+		}
+	}
+	if sys, ok := req["system"].([]interface{}); ok {
+		for j, b := range sys {
+			mark(fmt.Sprintf("s%d", j), b)
+		}
+	}
+	if _, ok := req["cache_control"]; ok {
+		marks = append(marks, "top")
+	}
+	msgs, _ := req["messages"].([]interface{})
+	var last []interface{}
+	for i, m := range msgs {
+		mm, _ := m.(map[string]interface{})
+		blocks, _ := mm["content"].([]interface{})
+		for j, b := range blocks {
+			mark(fmt.Sprintf("m%d.%d", i, j), b)
+		}
+		last = blocks
+	}
+	format := "-"
+	if oc, ok := req["output_config"].(map[string]interface{}); ok {
+		if f, ok := oc["format"].(map[string]interface{}); ok {
+			format, _ = f["type"].(string)
+		}
+	}
+	if f, ok := req["output_format"].(map[string]interface{}); ok {
+		t, _ := f["type"].(string)
+		format = "output_format:" + t
+	}
+	parts := make([]string, len(last))
+	for j, b := range last {
+		bm, _ := b.(map[string]interface{})
+		text, _ := bm["text"].(string)
+		parts[j] = shortHash(withoutKey(b, "cache_control"))[:4] + ":" + strconv.Itoa(len(text))
+	}
+	log.Printf("Trace: session=%s shape: keys=%s format=%s cache_control=[%s] last=%d [%s]",
+		session, strings.Join(keys, ","), format, strings.Join(marks, " "), len(last), strings.Join(parts, " "))
+}
+
+// traceMarker logs whether prepareSession put the client prefix cache marker
+// on the request and, when it did not, which condition stopped it.
+func traceMarker(r *http.Request, marked, clientTools, schema, noTTL bool, msgs []sessionMessage) {
+	session := r.Header.Get("X-Claude-Code-Session-Id")
+	if len(session) > 8 {
+		session = session[:8]
+	}
+	why := "added"
+	switch {
+	case marked:
+	case clientTools:
+		why = "skipped: client tools"
+	case schema:
+		why = "skipped: structured output"
+	case noTTL:
+		why = "skipped: cache ttl auto"
+	case len(msgs) > 1:
+		why = fmt.Sprintf("skipped: %d session messages", len(msgs))
+	default:
+		why = "skipped: last message holds a tool result"
+	}
+	log.Printf("Trace: session=%s cache marker %s", session, why)
 }

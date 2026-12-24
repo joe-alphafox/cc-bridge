@@ -161,3 +161,36 @@ func TestUnmarkTranscript_OnlyTouchesUserBlocks(t *testing.T) {
 		t.Error("an unmarked transcript was written again")
 	}
 }
+
+// Claude Code's auto-mode classifier sends the conversation so far followed
+// by fixed closing blocks, and marks the last conversation blocks itself.
+// The next request inserts blocks before the closing ones, so only an entry
+// ending at the client's last marked block is a prefix of it.
+func TestCacheMarker_FollowsTheClientsLastMarkedBlock(t *testing.T) {
+	for _, c := range []struct {
+		name, messages string
+		want           int
+	}{
+		{"one message", `[{"role":"user","content":[
+			{"type":"text","text":"action 1"},
+			{"type":"text","text":"action 2","cache_control":{"type":"ephemeral"}},
+			{"type":"text","text":"action 3","cache_control":{"type":"ephemeral"}},
+			{"type":"text","text":"</transcript>"},
+			{"type":"text","text":"Classify the last action."}]}]`, 2},
+		{"rules then conversation", `[
+			{"role":"user","content":[{"type":"text","text":"Rules"}]},
+			{"role":"user","content":[
+				{"type":"text","text":"action 1","cache_control":{"type":"ephemeral"}},
+				{"type":"text","text":"  "},
+				{"type":"text","text":"Classify the last action."}]}]`, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeCLI(t, "text.jsonl", withCacheTTL("1h"))
+			decodeMessage(t, f.post(`{"model":"claude-haiku-5-5","max_tokens":100,"system":"Classify.","messages":`+c.messages+`}`))
+			want := map[int]interface{}{c.want: map[string]interface{}{"type": "ephemeral", "ttl": "1h"}}
+			if got := cacheControls(t, f); !reflect.DeepEqual(got, want) {
+				t.Errorf("cache_control by block = %v, want %v", got, want)
+			}
+		})
+	}
+}
