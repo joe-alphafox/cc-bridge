@@ -33,6 +33,10 @@ func newUUID() string {
 type sessionMessage struct {
 	role    string
 	content []map[string]interface{}
+	// markEnd is the number of content blocks up to and including the last
+	// one the client sent with cache_control (which the block itself loses);
+	// 0 when the client marked none. prepareSession puts its marker there.
+	markEnd int
 }
 
 // canUseSession reports whether messages can be answered natively: the CLI
@@ -50,7 +54,7 @@ func sessionMessages(messages []Message, nativeTools bool) ([]sessionMessage, er
 		if m.Role != "user" && m.Role != "assistant" {
 			return nil, fmt.Errorf("messages.%d.role: must be \"user\" or \"assistant\"", i)
 		}
-		blocks, err := sessionContent(m.Role, m.Content, nativeTools)
+		blocks, markEnd, err := sessionContent(m.Role, m.Content, nativeTools)
 		if err != nil {
 			return nil, fmt.Errorf("messages.%d: %w", i, err)
 		}
@@ -59,10 +63,13 @@ func sessionMessages(messages []Message, nativeTools bool) ([]sessionMessage, er
 		}
 		// Consecutive messages of the same role are merged.
 		if n := len(out); n > 0 && out[n-1].role == m.Role {
+			if markEnd > 0 {
+				out[n-1].markEnd = len(out[n-1].content) + markEnd
+			}
 			out[n-1].content = append(out[n-1].content, blocks...)
 			continue
 		}
-		out = append(out, sessionMessage{role: m.Role, content: blocks})
+		out = append(out, sessionMessage{role: m.Role, content: blocks, markEnd: markEnd})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("messages: no usable content")
@@ -76,7 +83,10 @@ func sessionMessages(messages []Message, nativeTools bool) ([]sessionMessage, er
 	return out, nil
 }
 
-func sessionContent(role string, content interface{}, nativeTools bool) ([]map[string]interface{}, error) {
+// sessionContent converts a message's content to session blocks. markEnd is
+// the number of blocks up to and including the last one converted from a
+// block the client sent with cache_control, or 0.
+func sessionContent(role string, content interface{}, nativeTools bool) (out []map[string]interface{}, markEnd int, err error) {
 	var items []interface{}
 	switch v := content.(type) {
 	case string:
@@ -84,12 +94,11 @@ func sessionContent(role string, content interface{}, nativeTools bool) ([]map[s
 	case []interface{}:
 		items = v
 	case nil:
-		return nil, nil
+		return nil, 0, nil
 	default:
-		return nil, errors.New("content: must be a string or an array of content blocks")
+		return nil, 0, errors.New("content: must be a string or an array of content blocks")
 	}
 
-	var out []map[string]interface{}
 	addText := func(s string) {
 		if strings.TrimSpace(s) != "" {
 			out = append(out, map[string]interface{}{"type": "text", "text": s})
@@ -98,8 +107,10 @@ func sessionContent(role string, content interface{}, nativeTools bool) ([]map[s
 	for j, item := range items {
 		b, ok := item.(map[string]interface{})
 		if !ok {
-			return nil, fmt.Errorf("content.%d: expected an object", j)
+			return nil, 0, fmt.Errorf("content.%d: expected an object", j)
 		}
+		_, marked := b["cache_control"]
+		before := len(out)
 		typ, _ := b["type"].(string)
 		switch typ {
 		case "text":
@@ -108,7 +119,7 @@ func sessionContent(role string, content interface{}, nativeTools bool) ([]map[s
 		case "image", "document":
 			blk, err := mediaBlock(typ, b)
 			if err != nil {
-				return nil, fmt.Errorf("content.%d: %w", j, err)
+				return nil, 0, fmt.Errorf("content.%d: %w", j, err)
 			}
 			out = append(out, blk)
 		case "tool_use":
@@ -141,8 +152,11 @@ func sessionContent(role string, content interface{}, nativeTools bool) ([]map[s
 		default:
 			debugLog("Ignoring unsupported content block type %q", typ)
 		}
+		if marked && len(out) > before {
+			markEnd = len(out)
+		}
 	}
-	return out, nil
+	return out, markEnd, nil
 }
 
 // mediaBlock copies an image or document block without cache_control.
@@ -247,7 +261,11 @@ func prepareSession(spec *runSpec, dir, cwd string, msgs []sessionMessage, marke
 	}
 	content := append([]map[string]interface{}{}, last.content...)
 	if len(msgs) == 1 && marker != nil && len(content) > 0 {
-		content[len(content)-1] = withCacheControl(content[len(content)-1], marker)
+		at := len(content) - 1
+		if last.markEnd > 0 {
+			at = last.markEnd - 1
+		}
+		content[at] = withCacheControl(content[at], marker)
 		marked = true
 	}
 	stdin, err := buildStdinMessage(append(content, hostNote(cwd, false)))
