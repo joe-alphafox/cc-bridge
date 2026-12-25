@@ -109,6 +109,10 @@ function clientToolServer(tools, results) {
 }
 
 function sessionOptions(session, spec) {
+  // Always the machine's Claude Code CLI (the bridge resolves it and passes
+  // its path). Never the copy bundled with the Agent SDK: Cindy runs the
+  // machine's CLI too, and both sides of a comparison must use the same one.
+  if (!spec.executable) throw new Error('the SDK backend needs the machine Claude Code CLI (CLAUDE_CLI_PATH)');
   const clientTools = spec.tools ?? null;
   const names = new Set((clientTools ?? []).map((t) => t.name));
   const options = {
@@ -134,6 +138,7 @@ function sessionOptions(session, spec) {
       ? { type: 'preset', preset: 'claude_code', append: spec.system }
       : spec.system,
     stderr: (data) => { session.stderr = (session.stderr + data).slice(-STDERR_TAIL); },
+    pathToClaudeCodeExecutable: spec.executable,
     spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
       const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.stderr.on('data', (data) => options.stderr(String(data)));
@@ -142,7 +147,6 @@ function sessionOptions(session, spec) {
       return child;
     },
   };
-  if (spec.executable) options.pathToClaudeCodeExecutable = spec.executable;
   if (spec.effort) options.effort = spec.effort;
   if (spec.thinkingDisplay) options.extraArgs['thinking-display'] = spec.thinkingDisplay;
   if (spec.schema) options.outputFormat = { type: 'json_schema', schema: spec.schema };

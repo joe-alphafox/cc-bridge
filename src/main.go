@@ -65,14 +65,21 @@ func main() {
 
 	backend := firstNonEmpty(*backendFlag, os.Getenv("CC_BRIDGE_BACKEND"), backendCLI)
 	systemPrompt := firstNonEmpty(*systemPromptFlag, os.Getenv("CC_BRIDGE_SYSTEM_PROMPT"))
-	sdk, err := sdkFromEnv(backend, systemPrompt)
+	// Both backends run the machine's Claude Code CLI (never the copy bundled
+	// with the Agent SDK, as Cindy too): CLAUDE_CLI_PATH, PATH, then the
+	// usual install directories.
+	cliPath, err := resolveClaudeCLI(os.Getenv("CLAUDE_CLI_PATH"))
+	if err != nil {
+		removeInstance(instanceDir)
+		log.Fatal(err)
+	}
+	sdk, err := sdkFromEnv(backend, systemPrompt, cliPath)
 	if err != nil {
 		removeInstance(instanceDir)
 		log.Fatal(err)
 	}
 	defer sdk.stop()
 
-	cliPath := getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
 	var sb *sandbox
 	switch mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS); mode {
 	case "off":
@@ -179,7 +186,7 @@ func main() {
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
 	if sdk != nil {
-		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s (system prompt: %s)", sdkEntrypoint, sdk.SystemPrompt)
+		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s, CLI %s (system prompt: %s)", sdkEntrypoint, cliPath, sdk.SystemPrompt)
 		if srv.residents.enabled() {
 			log.Printf("Resident sessions: up to %d wait %v for the next user message", srv.cfg.ResidentMax, srv.residents.ttl)
 		} else {

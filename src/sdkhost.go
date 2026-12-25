@@ -25,10 +25,12 @@ import (
 // after startCLI (relay, tool calls, errors, transcripts) is shared with the
 // CLI backend. What differs:
 //
-//   - Sessions authenticate with the machine's Claude Code subscription login,
-//     like the CLI backend, and identify themselves as Claude Desktop
-//     (CLAUDE_CODE_ENTRYPOINT=claude-desktop), as Cindy does. API keys and
-//     bearer tokens never reach a session: this backend is for subscriptions.
+//   - Sessions run the machine's Claude Code CLI (resolved like Cindy's, see
+//     resolveClaudeCLI) - never the copy bundled with the SDK - and
+//     authenticate with the machine's subscription login, like the CLI
+//     backend. They identify themselves as Claude Desktop
+//     (CLAUDE_CODE_ENTRYPOINT=claude-desktop). API keys and bearer tokens
+//     never reach a session: this backend is for subscriptions.
 //   - A session stays alive across user turns (resident.go).
 //   - Claude Code's own system prompt is kept and the client's is appended;
 //     CC_BRIDGE_SYSTEM_PROMPT=client gives the client's prompt only.
@@ -84,7 +86,7 @@ type sdkBackend struct {
 // The default system prompt mode differs: the CLI backend has always replaced
 // Claude Code's prompt with the client's, while the SDK backend keeps it (as
 // Cindy does). An explicit CC_BRIDGE_SYSTEM_PROMPT / --system-prompt wins.
-func sdkFromEnv(backend, systemPrompt string) (*sdkBackend, error) {
+func sdkFromEnv(backend, systemPrompt, cliPath string) (*sdkBackend, error) {
 	if systemPrompt != "" && systemPrompt != systemPromptClient && systemPrompt != systemPromptClaudeCode {
 		return nil, fmt.Errorf("unknown system prompt mode %q (use %s or %s)", systemPrompt, systemPromptClient, systemPromptClaudeCode)
 	}
@@ -101,12 +103,15 @@ func sdkFromEnv(backend, systemPrompt string) (*sdkBackend, error) {
 		if systemPrompt == "" {
 			systemPrompt = systemPromptClaudeCode
 		}
+		if strings.TrimSpace(cliPath) == "" {
+			return nil, errors.New("the SDK backend needs the machine's Claude Code CLI (set CLAUDE_CLI_PATH or install claude)")
+		}
 	default:
 		return nil, fmt.Errorf("unknown backend %q (use %s or %s)", backend, backendCLI, backendSDK)
 	}
 	b := &sdkBackend{
 		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: os.Getenv("CC_BRIDGE_SDK_HOST"),
-		Executable: os.Getenv("CLAUDE_CLI_PATH"), SystemPrompt: systemPrompt,
+		Executable: cliPath, SystemPrompt: systemPrompt,
 	}
 	if b.Script == "" {
 		b.Script = findSDKHost()
@@ -216,6 +221,9 @@ func (b *sdkBackend) initialize(ctx context.Context, cfg Config) (*cliProcess, e
 }
 
 func (b *sdkBackend) open(ctx context.Context, cfg Config, op string, spec sdkSpec) (*cliProcess, error) {
+	if strings.TrimSpace(spec.Executable) == "" {
+		return nil, errors.New("the SDK backend needs the machine's Claude Code CLI (CLAUDE_CLI_PATH)")
+	}
 	proc, err := b.host()
 	if err != nil {
 		log.Printf("SDK host unavailable: %v", err)

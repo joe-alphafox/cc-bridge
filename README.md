@@ -371,7 +371,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_NODE` | `node` | SDK backend: the Node executable (20 or later) |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
-| `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
+| `CLAUDE_CLI_PATH` | `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` | Path to the machine's Claude Code CLI; both backends run this one (never the SDK's bundled copy) |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`), including time spent waiting for tool results |
 
 ---
@@ -385,7 +385,7 @@ make build sdk-host        # sdk-host installs the SDK with its own Claude Code 
 ./build/ccbridge --backend sdk
 ```
 
-Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). The SDK sessions use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
+Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). The SDK sessions use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. Both backends run the machine's Claude Code CLI — `CLAUDE_CLI_PATH` when set, else `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` (the same search Cindy does on Linux). The SDK backend never falls back to the Claude Code copy bundled with the Agent SDK, so the bridge and Cindy run the same CLI version on a machine. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
 
 | | `cli` | `sdk` |
 |---|---|---|
@@ -398,6 +398,8 @@ Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does
 | `/usage` | the subscription's usage windows | `404` |
 
 A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude Code settings and `CLAUDE.md` files are not used (`settingSources` is off). The memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
+
+The CLI backend can run every CLI in bubblewrap (`CC_BRIDGE_SANDBOX=bwrap`, the Linux default) so that host paths, home and hostname do not reach the prompt and the CLI sees no host files. The SDK backend does not support that sandbox yet: run it with `CC_BRIDGE_SANDBOX=off`. Cindy does not sandbox Claude Code either — it runs the machine's CLI as the user and relies on Claude Code's permission modes and its `canUseTool` approvals; the SDK backend likewise disables built-in tools and loads no host settings.
 
 ## Project Structure
 

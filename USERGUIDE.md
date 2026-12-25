@@ -173,16 +173,16 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_TRACE` | `false` | Log each request's structure (hashes of system prompt, tools and messages, block types, and the headings of system prompt sections that changed; no content) to diagnose prompt cache misses |
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
-| `CLAUDE_CLI_PATH` | `claude` | Path to Claude CLI |
+| `CLAUDE_CLI_PATH` | `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` | Path to the machine's Claude Code CLI; both backends run this one (never the SDK's bundled copy) |
 | `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`), including time spent waiting for tool results |
 
 ### SDK backend (`--backend sdk`)
 
-`--backend sdk` runs Claude Code through the official Claude Agent SDK instead of `claude -p`; the API is the same. Log in with the Claude Code CLI first (as above). The SDK sessions use the same subscription login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. No Anthropic API key is used; if the Claude Code login is an API key rather than a subscription, the session is refused.
+`--backend sdk` runs Claude Code through the official Claude Agent SDK instead of `claude -p`; the API is the same. Log in with the Claude Code CLI first (as above). The SDK sessions use the same subscription login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. No Anthropic API key is used; if the Claude Code login is an API key rather than a subscription, the session is refused. Both backends run the machine's Claude Code CLI (`CLAUDE_CLI_PATH`, else `claude` on PATH, then `~/.local/bin/claude` and the other usual install directories — the same search Cindy does); the SDK's bundled CLI is never used.
 
 - **System prompt:** by default Claude Code's own system prompt is kept and the client's is appended (`--system-prompt claude_code`); `--system-prompt client` gives the client's only, as the CLI backend always does.
 - **Conversation:** the next user message goes to the same Claude Code process, as do tool results; an edited history or changed settings gets a new process (from the transcript).
-- **Requirements:** Node 20+ and `make sdk-host`; set `CC_BRIDGE_SANDBOX=off` on Linux (the SDK backend has no bwrap sandbox yet). `/usage` is not available.
+- **Requirements:** Node 20+ and `make sdk-host`; set `CC_BRIDGE_SANDBOX=off` on Linux (the SDK backend has no bwrap sandbox yet; Cindy does not sandbox Claude Code either). `/usage` is not available.
 - **Subscription token:** a long-lived token from `claude setup-token` can be given instead of the config-dir login via `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` can be passed the same way to use another endpoint.
 
 See the [SDK backend section](README.md#sdk-backend) for the full comparison.

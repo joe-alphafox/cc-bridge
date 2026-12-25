@@ -235,6 +235,24 @@ type sdkBridge struct {
 	configDir string
 }
 
+// sdkBundledCLI is the Claude Code CLI bundled with the Agent SDK. The real
+// SDK tests point the host at it explicitly so the suite does not depend on
+// the machine's CLI; the bridge itself always uses the machine's CLI
+// (resolveClaudeCLI), never this one.
+func sdkBundledCLI(t *testing.T) string {
+	t.Helper()
+	bin, _ := filepath.Glob("../sdk-host/node_modules/@anthropic-ai/claude-agent-sdk-*/claude")
+	for _, p := range bin {
+		if !strings.Contains(p, "musl") {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
+		}
+	}
+	t.Fatal("no Claude Code executable in sdk-host/node_modules: run make sdk-host")
+	return ""
+}
+
 func newSDKBridge(t *testing.T, mods ...func(*Config)) *sdkBridge {
 	t.Helper()
 	script, _ := filepath.Abs("../sdk-host/host.mjs")
@@ -257,7 +275,8 @@ func newSDKBridge(t *testing.T, mods ...func(*Config)) *sdkBridge {
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
 	sdk := &sdkBackend{
-		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: script, SystemPrompt: systemPromptClaudeCode,
+		Node: getEnvOrDefault("CC_BRIDGE_NODE", "node"), Script: script, Executable: sdkBundledCLI(t),
+		SystemPrompt: systemPromptClaudeCode,
 	}
 	cfg := Config{
 		WorkDir: t.TempDir(), SessionDir: sessions, ProjectsDir: cliProjectsDir(nil), MaxConcurrency: 4,
@@ -991,11 +1010,7 @@ func TestSDK_LostTranscript(t *testing.T) {
 	cli := func(c *Config) {
 		t.Setenv("ANTHROPIC_API_KEY", sdkTestKey)
 		c.EnvKeep = []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"}
-		bin, _ := filepath.Glob("../sdk-host/node_modules/@anthropic-ai/claude-agent-sdk-*/claude")
-		if len(bin) == 0 {
-			t.Fatal("no Claude Code executable in sdk-host/node_modules")
-		}
-		c.CLIPath, _ = filepath.Abs(bin[0])
+		c.CLIPath = sdkBundledCLI(t)
 		c.SDK = nil
 	}
 	for name, tc := range map[string]struct {

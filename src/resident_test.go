@@ -96,7 +96,7 @@ func newFakeSDK(t *testing.T, keySource string, mods ...func(*Config)) *fakeCLI 
 	if err := os.WriteFile(node, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sdk := &sdkBackend{Node: node, Script: filepath.Join(dir, "host.mjs"), SystemPrompt: systemPromptClaudeCode}
+	sdk := &sdkBackend{Node: node, Script: filepath.Join(dir, "host.mjs"), Executable: os.Args[0], SystemPrompt: systemPromptClaudeCode}
 	t.Cleanup(sdk.stop)
 	return newFakeCLI(t, "text.jsonl", append([]func(*Config){func(c *Config) {
 		c.SDK, c.ProjectsDir = sdk, filepath.Join(dir, "projects")
@@ -278,17 +278,19 @@ func TestSDKFromEnv(t *testing.T) {
 	}
 	t.Setenv("CC_BRIDGE_SDK_HOST", script)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x") // not used by the SDK backend
-	for _, tc := range []struct{ backend, prompt, wantPrompt, err string }{
-		{"cli", "", systemPromptClient, ""},
-		{"cli", "client", systemPromptClient, ""},
-		{"cli", "claude_code", "", "needs the SDK backend"},
-		{"sdk", "", systemPromptClaudeCode, ""},
-		{"sdk", "client", systemPromptClient, ""},
-		{"sdk", "claude_code", systemPromptClaudeCode, ""},
-		{"sdk", "mine", "", "unknown system prompt"},
-		{"SDK", "", "", "unknown backend"},
+	const cliPath = "/opt/claude/claude"
+	for _, tc := range []struct{ backend, prompt, wantPrompt, cliPath, err string }{
+		{"cli", "", systemPromptClient, "", ""},
+		{"cli", "client", systemPromptClient, "", ""},
+		{"cli", "claude_code", "", "", "needs the SDK backend"},
+		{"sdk", "", systemPromptClaudeCode, cliPath, ""},
+		{"sdk", "client", systemPromptClient, cliPath, ""},
+		{"sdk", "claude_code", systemPromptClaudeCode, cliPath, ""},
+		{"sdk", "", "", "", "needs the machine's Claude Code CLI"},
+		{"sdk", "mine", "", cliPath, "unknown system prompt"},
+		{"SDK", "", "", cliPath, "unknown backend"},
 	} {
-		sdk, err := sdkFromEnv(tc.backend, tc.prompt)
+		sdk, err := sdkFromEnv(tc.backend, tc.prompt, tc.cliPath)
 		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%+v: err = %v", tc, err)
 		}
@@ -298,9 +300,12 @@ func TestSDKFromEnv(t *testing.T) {
 		if sdk != nil && sdk.SystemPrompt != tc.wantPrompt {
 			t.Errorf("%+v: system prompt = %q, want %q", tc, sdk.SystemPrompt, tc.wantPrompt)
 		}
+		if sdk != nil && sdk.Executable != tc.cliPath {
+			t.Errorf("%+v: CLI = %q, want the machine's %q", tc, sdk.Executable, tc.cliPath)
+		}
 	}
 	t.Setenv("CC_BRIDGE_SDK_HOST", script+".missing")
-	if _, err := sdkFromEnv("sdk", ""); err == nil || !strings.Contains(err.Error(), "make sdk-host") {
+	if _, err := sdkFromEnv("sdk", "", cliPath); err == nil || !strings.Contains(err.Error(), "make sdk-host") {
 		t.Errorf("missing host script: err = %v", err)
 	}
 }
