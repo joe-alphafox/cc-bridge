@@ -81,15 +81,37 @@ func main() {
 	defer sdk.stop()
 
 	var sb *sandbox
-	switch mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS); mode {
+	mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS)
+	switch mode {
+	case "bwrap":
+		if sb, err = newSandbox(instanceDir, sessionDir); err != nil {
+			removeInstance(instanceDir)
+			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", err)
+		}
 	case "off":
-		if *checkFlag && sdk != nil {
+	default:
+		removeInstance(instanceDir)
+		log.Fatalf("Unknown sandbox mode %q (use bwrap or off)", mode)
+	}
+	if sdk != nil {
+		sdk.Sandbox = sb
+	}
+	if mode == "bwrap" {
+		version, perr := sb.probe(cliPath)
+		if perr != nil {
+			removeInstance(instanceDir)
+			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", perr)
+		}
+		log.Printf("Sandbox: bwrap (CLI %s, working directory %s)", version, sandboxWorkDir)
+	}
+	if *checkFlag {
+		if sdk != nil {
 			if _, cerr := sdk.host(); cerr != nil {
 				removeInstance(instanceDir)
 				log.Fatalf("The Agent SDK does not run: %v", cerr)
 			}
 			sdk.stop()
-		} else if *checkFlag {
+		} else if mode == "off" {
 			out, cerr := exec.Command(cliPath, "--version").CombinedOutput()
 			if cerr != nil {
 				removeInstance(instanceDir)
@@ -97,26 +119,6 @@ func main() {
 			}
 			log.Printf("Sandbox: off (CLI %s)", strings.TrimSpace(string(out)))
 		}
-	case "bwrap":
-		if sdk != nil {
-			removeInstance(instanceDir)
-			log.Fatal("The SDK backend does not support the bwrap sandbox yet (CC_BRIDGE_SANDBOX=off runs it without a sandbox)")
-		}
-		if sb, err = newSandbox(instanceDir, sessionDir); err == nil {
-			var version string
-			if version, err = sb.probe(cliPath); err == nil {
-				log.Printf("Sandbox: bwrap (CLI %s, working directory %s)", version, sandboxWorkDir)
-			}
-		}
-		if err != nil {
-			removeInstance(instanceDir)
-			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", err)
-		}
-	default:
-		removeInstance(instanceDir)
-		log.Fatalf("Unknown sandbox mode %q (use bwrap or off)", mode)
-	}
-	if *checkFlag {
 		removeInstance(instanceDir)
 		fmt.Println("OK")
 		os.Exit(0)

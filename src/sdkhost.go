@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -73,10 +74,11 @@ var sdkBlockedEnv = map[string]bool{
 
 // sdkBackend holds the SDK backend's settings and its host process.
 type sdkBackend struct {
-	Node         string // Node executable
-	Script       string // sdk-host/host.mjs
-	Executable   string // Claude Code executable ("": the one the SDK ships)
-	SystemPrompt string // systemPromptClient or systemPromptClaudeCode
+	Node         string   // Node executable
+	Script       string   // sdk-host/host.mjs
+	Executable   string   // the machine's Claude Code executable (required)
+	SystemPrompt string   // systemPromptClient or systemPromptClaudeCode
+	Sandbox      *sandbox // run the host and its sessions in bwrap (nil: off)
 
 	mu   sync.Mutex
 	proc *sdkHostProc // nil until started, and after it died
@@ -172,6 +174,19 @@ func (b *sdkBackend) sessionEnv(cfg Config, extra []string) map[string]string {
 	if cfg.CacheTTL != "" && cfg.CacheTTL != "auto" {
 		env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = cfg.CacheTTL
 	}
+	if b.Sandbox != nil {
+		// The session runs in the sandbox's neutral machine: its home, config
+		// dir and cwd are the fixed sandbox paths, and host path variables do
+		// not come along.
+		for _, k := range sandboxUnsetEnv {
+			delete(env, k)
+		}
+		env["HOME"] = sandboxHome
+		env["PWD"] = sandboxWorkDir
+		env["USER"] = "user"
+		env["LOGNAME"] = "user"
+		env["CLAUDE_CONFIG_DIR"] = b.Sandbox.cliConfigDir()
+	}
 	return env
 }
 
@@ -194,14 +209,36 @@ type sdkSpec struct {
 }
 
 func (b *sdkBackend) spec(cfg Config, spec runSpec) sdkSpec {
+	cwd := cfg.WorkDir
+	if b.Sandbox != nil {
+		cwd = sandboxWorkDir
+	}
 	return sdkSpec{
-		Model: spec.Model, Cwd: cfg.WorkDir, Env: b.sessionEnv(cfg, cliEnv(spec)), Executable: b.Executable,
+		Model: spec.Model, Cwd: cwd, Env: b.sessionEnv(cfg, cliEnv(spec)), Executable: b.executable(),
 		// Claude Code adds its own x-anthropic-billing-header line.
 		System:     strings.TrimSpace(strings.TrimPrefix(spec.System, relayMarker)),
 		SystemMode: b.SystemPrompt, Effort: spec.Effort, ThinkingDisplay: spec.ThinkingDisplay,
-		Schema: spec.Schema, Resume: spec.Resume, Persist: spec.Persist,
+		Schema: spec.Schema, Resume: b.mapPath(spec.Resume), Persist: spec.Persist,
 		Tools: spec.ClientTools, BuiltinTools: spec.BuiltinTools, Message: bytes.TrimSpace(spec.Stdin),
 	}
+}
+
+// executable is the Claude Code CLI as the session sees it: the machine CLI
+// itself, or the copy of it mounted inside the sandbox.
+func (b *sdkBackend) executable() string {
+	if b.Sandbox != nil {
+		return sandboxCLI
+	}
+	return b.Executable
+}
+
+// mapPath translates a host path (a transcript passed as resume) to where
+// the sandboxed session sees it.
+func (b *sdkBackend) mapPath(p string) string {
+	if b.Sandbox != nil && p != "" {
+		return b.Sandbox.mapPath(p)
+	}
+	return p
 }
 
 // start opens a session for spec. Like startCLI, it is not tied to a request.
@@ -247,7 +284,7 @@ func (b *sdkBackend) host() (*sdkHostProc, error) {
 		return b.proc, nil
 	}
 	b.proc = nil
-	proc, err := startSDKHost(b.Node, b.Script)
+	proc, err := startSDKHost(b.Node, b.Script, b.Sandbox, b.Executable)
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +313,9 @@ type sdkHostProc struct {
 	writeMu sync.Mutex
 	ready   chan struct{} // closed when the SDK is loaded
 	exited  chan struct{} // closed when the process is gone
+	// childPID is the host's PID inside the sandbox (bwrap reports it): 0
+	// until known, -1 once it exited. Nil without a sandbox.
+	childPID *atomic.Int64
 
 	mu       sync.Mutex
 	sessions map[string]*sdkSession // nil once the process is gone
@@ -286,8 +326,20 @@ type sdkHostProc struct {
 // command, so the host needs no credential.
 func hostEnv() []string { return cliBaseEnv(os.Environ(), nil) }
 
-func startSDKHost(node, script string) (*sdkHostProc, error) {
-	cmd := exec.Command(node, script)
+func startSDKHost(node, script string, sb *sandbox, cliPath string) (*sdkHostProc, error) {
+	var cmd *exec.Cmd
+	var statusR, statusW *os.File
+	var childPID *atomic.Int64
+	if sb != nil {
+		name, argv, err := sb.sdkHostCommand(node, script, cliPath)
+		if err != nil {
+			return nil, err
+		}
+		cmd = exec.Command(name, argv...)
+		childPID = new(atomic.Int64)
+	} else {
+		cmd = exec.Command(node, script)
+	}
 	cmd.Dir = filepath.Dir(script)
 	cmd.Env = hostEnv()
 	stdin, err := cmd.StdinPipe()
@@ -302,10 +354,24 @@ func startSDKHost(node, script string) (*sdkHostProc, error) {
 	if err != nil {
 		return nil, err
 	}
+	if sb != nil {
+		if statusR, statusW, err = os.Pipe(); err != nil {
+			return nil, err
+		}
+		cmd.ExtraFiles = []*os.File{statusW} // fd 3: --json-status-fd
+	}
 	if err := cmd.Start(); err != nil {
+		if statusW != nil {
+			statusW.Close()
+			statusR.Close()
+		}
 		return nil, fmt.Errorf("starting %s %s: %w", node, script, err)
 	}
-	h := &sdkHostProc{cmd: cmd, stdin: stdin, ready: make(chan struct{}), exited: make(chan struct{}), sessions: map[string]*sdkSession{}}
+	if statusW != nil {
+		statusW.Close()
+		go readChildPID(statusR, childPID)
+	}
+	h := &sdkHostProc{cmd: cmd, stdin: stdin, childPID: childPID, ready: make(chan struct{}), exited: make(chan struct{}), sessions: map[string]*sdkSession{}}
 	logged := make(chan struct{})
 	go func() {
 		defer close(logged)
@@ -425,7 +491,20 @@ func (h *sdkHostProc) stop() {
 	select {
 	case <-h.exited:
 	case <-time.After(5 * time.Second):
-		h.cmd.Process.Kill()
+		// In the sandbox, kill the host itself (PID 1 of the namespace), not
+		// just bwrap: killing bwrap alone would leave the host and its
+		// sessions running.
+		if h.childPID != nil {
+			if pid := h.childPID.Load(); pid > 0 {
+				if p, err := os.FindProcess(int(pid)); err == nil {
+					p.Kill()
+				}
+			} else {
+				h.cmd.Process.Kill()
+			}
+		} else {
+			h.cmd.Process.Kill()
+		}
 		<-h.exited
 	}
 }

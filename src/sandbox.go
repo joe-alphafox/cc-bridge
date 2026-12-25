@@ -40,6 +40,8 @@ const (
 	sandboxSessionDir = "/sessions"
 	sandboxCLI        = "/opt/claude/claude"
 	sandboxHostname   = "bridge"
+	sandboxNode       = "/opt/node"
+	sandboxSDKHost    = "/sdk-host"
 )
 
 // sandboxHiddenDirs are Claude config subdirectories replaced by empty
@@ -184,8 +186,10 @@ func (s *sandbox) command(cliPath string, args []string, statusFD bool) (string,
 	return s.bwrap, s.buildArgs(bin, args, statusFD), nil
 }
 
-// buildArgs is the bwrap command line for the CLI binary bin.
-func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
+// systemArgs are the bwrap options shared by every sandboxed process: the
+// namespaces, hostname, the normally read-only system mounts, /proc, /dev
+// and a private /tmp.
+func (s *sandbox) systemArgs() []string {
 	a := []string{
 		// The CLI is PID 1 of its own PID namespace, so SIGTERM from the
 		// bridge reaches it directly; it dies with the bridge.
@@ -200,12 +204,20 @@ func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
 	if s.resolvDir != "" {
 		a = append(a, "--ro-bind-try", s.resolvDir, s.resolvDir)
 	}
-	a = append(a,
-		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-		"--ro-bind", bin, sandboxCLI,
+	return append(a, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
+}
+
+// environmentArgs mounts the sandbox's writable state: the private home and
+// the shared Claude config directory (with its history and plugins hidden,
+// and its projects directory replaced by the bridge's), the session
+// directory, the empty /work and the neutral identity variables. These are
+// the same for the CLI backend and the SDK host (all SDK sessions live in
+// the same namespace).
+func (s *sandbox) environmentArgs() []string {
+	a := []string{
 		"--bind", s.homeDir, sandboxHome,
 		"--bind", s.configDir, s.cliConfigDir(),
-	)
+	}
 	for _, d := range sandboxHiddenDirs {
 		if fi, err := os.Stat(filepath.Join(s.configDir, d)); err == nil && fi.IsDir() {
 			a = append(a, "--tmpfs", s.cliConfigDir()+"/"+d)
@@ -224,6 +236,14 @@ func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
 	for _, v := range sandboxUnsetEnv {
 		a = append(a, "--unsetenv", v)
 	}
+	return a
+}
+
+// buildArgs is the bwrap command line for the CLI binary bin.
+func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
+	a := s.systemArgs()
+	a = append(a, "--ro-bind", bin, sandboxCLI)
+	a = append(a, s.environmentArgs()...)
 	if statusFD {
 		a = append(a, "--json-status-fd", "3")
 	}
@@ -232,6 +252,56 @@ func (s *sandbox) buildArgs(bin string, args []string, statusFD bool) []string {
 		a = append(a, s.mapPath(arg))
 	}
 	return a
+}
+
+// sdkHostCommand is the bwrap command line for the SDK host: node running
+// sdk-host/host.mjs. The host's Claude Code sessions are its children and
+// inherit this namespace, so they get the same neutral machine as the CLI
+// backend's processes. The machine CLI itself is mounted at sandboxCLI (the
+// host is given that path as its executable), node at sandboxNode and the
+// sdk-host directory (with its node_modules) read-only at sandboxSDKHost.
+// The host is PID 1 of the namespace; closing its stdin ends it and every
+// session (see sdkHostProc.stop).
+func (s *sandbox) sdkHostCommand(node, script, cliPath string) (string, []string, error) {
+	nodeBin, err := exec.LookPath(node)
+	if err != nil {
+		return "", nil, err
+	}
+	if nodeBin, err = filepath.EvalSymlinks(nodeBin); err != nil {
+		return "", nil, err
+	}
+	cliBin, err := exec.LookPath(cliPath)
+	if err != nil {
+		return "", nil, err
+	}
+	if cliBin, err = filepath.EvalSymlinks(cliBin); err != nil {
+		return "", nil, err
+	}
+	script, err = filepath.Abs(script)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := os.Stat(script); err != nil {
+		return "", nil, err
+	}
+	if err := s.prepareDirs(); err != nil {
+		return "", nil, err
+	}
+	a := s.systemArgs()
+	a = append(a,
+		"--ro-bind", cliBin, sandboxCLI,
+		"--ro-bind", nodeBin, sandboxNode,
+		"--ro-bind", filepath.Dir(script), sandboxSDKHost,
+	)
+	a = append(a, s.environmentArgs()...)
+	// Unlike the CLI backend the host needs an explicit config dir inside the
+	// sandbox (its environment comes from the bridge, not from HOME).
+	if !s.customDir {
+		a = append(a, "--setenv", "CLAUDE_CONFIG_DIR", s.cliConfigDir())
+	}
+	a = append(a, "--json-status-fd", "3")
+	a = append(a, "--", sandboxNode, sandboxSDKHost+"/"+filepath.Base(script))
+	return s.bwrap, a, nil
 }
 
 // rootLinkArgs recreates /name in the sandbox: as the same symlink on

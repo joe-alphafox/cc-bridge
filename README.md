@@ -394,12 +394,12 @@ Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does
 | Tool calls between turns | the same process | the same process |
 | Next message of a conversation | a new process resumes the transcript | the same process continues |
 | System prompt | the client's | Claude Code's own, then the client's; `--system-prompt client` gives the client's only |
-| Sandbox on Linux | yes | not yet: set `CC_BRIDGE_SANDBOX=off` |
+| Sandbox on Linux | yes | yes (the SDK host and all its sessions run in one bwrap sandbox) |
 | `/usage` | the subscription's usage windows | `404` |
 
 A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude Code settings and `CLAUDE.md` files are not used (`settingSources` is off). The memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
 
-The CLI backend can run every CLI in bubblewrap (`CC_BRIDGE_SANDBOX=bwrap`, the Linux default) so that host paths, home and hostname do not reach the prompt and the CLI sees no host files. The SDK backend does not support that sandbox yet: run it with `CC_BRIDGE_SANDBOX=off`. Cindy does not sandbox Claude Code either — it runs the machine's CLI as the user and relies on Claude Code's permission modes and its `canUseTool` approvals; the SDK backend likewise disables built-in tools and loads no host settings.
+Both backends run in bubblewrap on Linux (`CC_BRIDGE_SANDBOX=bwrap`, the default): the CLI backend sandboxes each `claude` process, while the SDK backend sandboxes the SDK host (Node) and every Claude Code session it starts (one namespace). In both, Claude Code sees a neutral machine (`/work`, `/home/user`, hostname `bridge`, its own `/tmp`), only the Claude login and the bridge's transcript directory are shared, and host paths, home and hostname do not reach the prompt. The SDK host is started with node (`/opt/node`), the read-only sdk-host directory (`/sdk-host`) and the machine CLI (`/opt/claude/claude`) mounted; its sessions inherit the namespace. `CC_BRIDGE_SANDBOX=off` exists only for development machines without bubblewrap (e.g. macOS). Cindy does not sandbox Claude Code — it runs the machine's CLI as the user and relies on Claude Code's permission modes and its `canUseTool` approvals — but the bridge is an API relay on a shared host, so it keeps the sandbox.
 
 ## Project Structure
 
