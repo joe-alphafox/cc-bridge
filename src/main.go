@@ -147,8 +147,8 @@ func main() {
 		TranscriptTTL:  getEnvDuration("CC_BRIDGE_TRANSCRIPT_TTL", time.Hour),
 		ProjectsDir:    projectsDir,
 		SDK:            sdk,
-		ResidentMax:    getEnvInt("CC_BRIDGE_RESIDENT_MAX", 8),
-		ResidentTTL:    getEnvDuration("CC_BRIDGE_RESIDENT_TTL", 10*time.Minute),
+		ResidentMax:    getEnvInt("CC_BRIDGE_RESIDENT_MAX", 16),
+		ResidentTTL:    getEnvDuration("CC_BRIDGE_RESIDENT_TTL", 30*time.Minute),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
