@@ -174,7 +174,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_SANDBOX` | `bwrap` on Linux, `off` elsewhere | `bwrap` (Linux, needs [bubblewrap](https://github.com/containers/bubblewrap), installed by `install.sh`): run each CLI process in a sandbox that shows it a neutral machine (working directory `/work`, home `/home/user`, its own `/tmp`, hostname `bridge`, no host processes; only the Claude login is shared). The environment details the CLI adds to every request then say nothing about the host. Platform, kernel version and the account email are still sent. The bridge refuses to start if the sandbox does not work; `off` runs the CLI directly |
 | `CC_BRIDGE_DEBUG` | `false` | Enable debug logging |
 | `CLAUDE_CLI_PATH` | `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` | Path to the machine's Claude Code CLI; both backends run this one (never the SDK's bundled copy) |
-| `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`), including time spent waiting for tool results |
+| `CLAUDE_CLI_TIMEOUT` | none | CLI execution timeout (e.g., `30m`, `1h`), including time spent waiting for tool results. On the SDK backend it limits one reply turn only; a resident session waiting for the next message or for client tool results does not count |
 
 ### SDK backend (`--backend sdk`)
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os/exec"
@@ -26,6 +27,9 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 	defer cancel()
 
 	if s.cfg.SDK != nil {
+		if err := s.checkSDKLogin(ctx); err != nil {
+			return "", err
+		}
 		models, err := s.refreshModels(ctx)
 		if err != nil {
 			return "", fmt.Errorf("the Agent SDK cannot start Claude Code: %v", err)
@@ -96,6 +100,35 @@ func (s *server) selfCheckLoop(ctx context.Context, interval time.Duration) {
 			s.runSelfCheck(ctx)
 		}
 	}
+}
+
+// checkSDKLogin checks the subscription login before reporting health. The SDK
+// host's initializationResult (models) makes no API call and succeeds even
+// when the login is gone; without this check /health would stay 200 and only
+// real messages would fail. `claude auth status` is also what install.sh uses.
+func (s *server) checkSDKLogin(ctx context.Context) error {
+	cli := s.cfg.CLIPath
+	if s.cfg.SDK != nil && s.cfg.SDK.Executable != "" {
+		cli = s.cfg.SDK.Executable // tests often set only the backend's executable
+	}
+	if strings.TrimSpace(cli) == "" {
+		return fmt.Errorf("the SDK backend has no Claude Code CLI to check the login")
+	}
+	out, err := exec.CommandContext(ctx, cli, "auth", "status", "--json").Output()
+	var status struct {
+		LoggedIn bool `json:"loggedIn"`
+	}
+	jerr := json.Unmarshal(out, &status)
+	if jerr == nil && !status.LoggedIn {
+		return fmt.Errorf("Claude Code is not logged in (run `claude auth login` on the bridge machine)")
+	}
+	if err != nil {
+		return fmt.Errorf("Claude Code login check failed: %v", err)
+	}
+	if jerr != nil {
+		return fmt.Errorf("Claude Code login check returned unexpected output: %v", jerr)
+	}
+	return nil
 }
 
 // supportsThinkingDisplay reports whether the CLI has --thinking-display. The

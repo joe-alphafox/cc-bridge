@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,6 +19,15 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSDK_SelfCheckChecksLogin(t *testing.T) {
+	b := newSDKBridge(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	if _, err := b.srv.selfCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "not logged in") {
+		t.Fatalf("selfCheck with no login = %v, want a not-logged-in error", err)
+	}
+}
 
 // These tests run the real Claude Agent SDK and Claude Code against a local
 // stand-in for the Messages API, so they need no account and cost nothing.

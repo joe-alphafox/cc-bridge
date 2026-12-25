@@ -274,8 +274,13 @@ func (s *server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			s.parks.cancel(e.parkCalls)
 		}
 		ok := e.wait(r.Context().Done())
-		if e.resident != nil {
-			s.residents.release(e.resident)
+		// A resident run can be claimed by another request after takeTranscript
+		// looked it up: s.residents.take may have removed it in between. Only
+		// the request that actually removes the run may use its transcript;
+		// otherwise two processes would resume and write the same path. An
+		// expired run was not claimed, so its transcript is still safe to use.
+		if e.resident != nil && !s.residents.release(e.resident) && s.residents.taken(e.resident) {
+			return ""
 		}
 		if !ok {
 			return ""
@@ -593,6 +598,7 @@ func (s *server) respondWaiting(w http.ResponseWriter, r *http.Request, req Anth
 	_, err := s.drive(ctx, p, opts, sink, next)
 	if err != nil && ctx.Err() == nil && p.progress == before && (sse == nil || !sse.started) {
 		log.Printf("%s ended without output (%v), resuming from the session file", what, err)
+		p.stop() // the next process will resume the same transcript; no second writer
 		return false
 	}
 	defer func() { s.finishRequest(ctx, rec, err) }()

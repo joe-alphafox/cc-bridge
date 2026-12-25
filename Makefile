@@ -32,7 +32,7 @@ test:
 test-integration:
 	go test -tags=integration -v ./src/...
 
-# Install the Claude Agent SDK and its Claude Code binary for --backend sdk (needs Node 20+)
+# Install the Claude Agent SDK and its Node dependencies for --backend sdk (needs Node 20+)
 sdk-host:
 	cd sdk-host && npm ci --no-audit --no-fund
 

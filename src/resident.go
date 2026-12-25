@@ -37,6 +37,7 @@ type residentRun struct {
 
 	settled chan struct{} // closed once the turn is over; ok is set then
 	ok      bool
+	claimed bool // a request took it from the pool (protected by pool.mu)
 }
 
 // residentPool holds resident runs. A zero max disables it.
@@ -167,7 +168,7 @@ func (rp *residentPool) take(key, settings string, done <-chan struct{}) *reside
 		// Left to the caller, which resumes its transcript and then stops it.
 		return nil
 	}
-	if !rp.remove(run, nil) {
+	if !rp.claim(run) {
 		return nil // ended, or another request took it
 	}
 	if !run.ok || !run.idle() {
@@ -177,6 +178,29 @@ func (rp *residentPool) take(key, settings string, done <-chan struct{}) *reside
 	}
 	rp.count(&rp.continued)
 	return run
+}
+
+// claim removes run from the pool and marks it as taken by one request. A
+// transcript caller that later finds the run gone can tell an expired run
+// (whose transcript is safe to resume) from one another request now owns.
+func (rp *residentPool) claim(run *residentRun) bool {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.runs[run.key] != run {
+		return false
+	}
+	delete(rp.runs, run.key)
+	run.timer.Stop()
+	run.claimed = true
+	return true
+}
+
+// taken reports whether another request claimed run. Protected by pool.mu so
+// it is ordered with claim.
+func (rp *residentPool) taken(run *residentRun) bool {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	return run.claimed
 }
 
 func (rp *residentPool) count(n *int64) {
@@ -203,11 +227,15 @@ func (r *residentRun) idle() bool {
 	return true
 }
 
-// release stops run, if it still waits: its transcript is resumed instead.
-func (rp *residentPool) release(run *residentRun) {
+// release stops run, if it still waits: its transcript is resumed instead. It
+// reports whether this caller actually removed the run; false means it was
+// already removed (expired, or claimed by another request; see taken).
+func (rp *residentPool) release(run *residentRun) bool {
 	if rp.remove(run, &rp.changed) {
 		run.p.stop()
+		return true
 	}
+	return false
 }
 
 // closeAll stops every resident run (shutdown).

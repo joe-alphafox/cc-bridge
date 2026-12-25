@@ -11,6 +11,11 @@
 - With the SDK backend, a conversation keeps its Claude Code process between user messages (`CC_BRIDGE_RESIDENT_MAX`, default 16, `0` off; `CC_BRIDGE_RESIDENT_TTL`, default 30m; `mode=resident` in the log, `resident` on `/stats`). The defaults mirror the idle limits Cindy applies to remote-agent sessions (16 per device, 30m idle). A request goes to that process only when its history, system prompt, tools, `max_tokens` and effort are what the process holds; anything else resumes the transcript or a session file in a new process.
 - `install.sh --backend sdk` installs the SDK backend: Node 20+ (downloads a checksum-verified Node 22.22.1 if needed), `sdk-host` with its npm dependencies under `~/.local/share/cc-bridge/sdk-host`, and writes `CC_BRIDGE_BACKEND`, `CC_BRIDGE_SDK_HOST` and `CC_BRIDGE_NODE` to the service env file.
 
+### Fixed
+- The SDK backend's self-check and `/health` now verify `claude auth status --json`: initializing the SDK reports models without an API call, so an expired or missing subscription login used to leave `/health` at 200 and fail only real messages.
+- Two simultaneous requests for the same resident conversation can no longer both resume and write the same transcript. Only the request that removes the resident run may use its transcript; a request that lost the claim falls back to a session file.
+- A failed `install.sh --backend sdk` upgrade no longer deletes the working SDK host or switches the service env to SDK before the new binary passes `-check`: `sdk-host` is staged and swapped after `npm ci`, and the backend values are written only after the check succeeds. `--backend sdk --no-service` now fails before doing any work.
+
 ## 0.13.5
 
 ### Fixed

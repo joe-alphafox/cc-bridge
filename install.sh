@@ -57,7 +57,7 @@ Usage: install.sh [options]
                      SDK; installs sdk-host and needs Node 20+)
   --prefix DIR       install under DIR/bin and DIR/share/cc-bridge (default: ~/.local)
   --skip-packages    do not install system packages (only check them)
-  --no-service       build, check and install the binary only (no systemd service)
+  --no-service       build, check and install the binary only (no systemd service; not with --backend sdk)
   --no-login         do not start the Claude login when the CLI is logged out
   --tunnel VALUE     Cloudflare Tunnel for a public HTTPS URL:
                        quick     anonymous trycloudflare.com URL, no account
@@ -383,12 +383,19 @@ ensure_node() {
 prepare_sdk_host() {
   step "SDK host"
   SDK_HOST_PATH="$DATA_DIR/sdk-host/host.mjs"
-  rm -rf "$DATA_DIR/sdk-host"
-  mkdir -p "$DATA_DIR/sdk-host"
-  cp "$SRC_DIR/sdk-host/package.json" "$SRC_DIR/sdk-host/package-lock.json" "$SRC_DIR/sdk-host/host.mjs" "$DATA_DIR/sdk-host/"
+  local new="$DATA_DIR/sdk-host.new" old="$DATA_DIR/sdk-host"
+  # Install beside the old host and swap only after npm ci succeeds; a failed
+  # upgrade must leave the working SDK host in place.
+  rm -rf "$new"
+  mkdir -p "$new"
+  cp "$SRC_DIR/sdk-host/package.json" "$SRC_DIR/sdk-host/package-lock.json" "$SRC_DIR/sdk-host/host.mjs" "$new/"
   info "installing the Agent SDK (npm ci)"
-  (cd "$DATA_DIR/sdk-host" && PATH="$(dirname "$NODE"):$PATH" "$NPM" ci --no-audit --no-fund) ||
-    die "npm ci failed in $DATA_DIR/sdk-host"
+  if ! (cd "$new" && PATH="$(dirname "$NODE"):$PATH" "$NPM" ci --no-audit --no-fund); then
+    rm -rf "$new"
+    die "npm ci failed in $new (the previous SDK host was left in place)"
+  fi
+  rm -rf "$old"
+  mv "$new" "$old"
   ok "$SDK_HOST_PATH"
 }
 
@@ -482,8 +489,15 @@ choose_tunnel() {
 check_binary() {
   step "Checking the new binary"
   local out
-  # Same settings as the service: the env file decides the sandbox mode.
-  if ! out=$( (set -a; [ -f "$ENV_FILE" ] && . "$ENV_FILE"; set +a; "$BUILD_DIR/ccbridge" -check) 2>&1); then
+  # Same settings as the service: the env file decides the sandbox mode. The
+  # selected backend is applied inline (not written to the env file until the
+  # check succeeds, so a failed upgrade cannot change the old service).
+  if ! out=$( (set -a; [ -f "$ENV_FILE" ] && . "$ENV_FILE"; set +a;
+      export CC_BRIDGE_BACKEND="$BACKEND"
+      if [ "$BACKEND" = sdk ]; then
+        export CC_BRIDGE_SDK_HOST="$SDK_HOST_PATH" CC_BRIDGE_NODE="$NODE"
+      fi
+      "$BUILD_DIR/ccbridge" -check) 2>&1); then
     printf '%s\n' "$out" >&2
     die "the new binary cannot run the Claude CLI (nothing was replaced)"
   fi
@@ -879,6 +893,9 @@ main() {
     BACKEND="${BACKEND:-cli}"
   fi
   case "$BACKEND" in cli|sdk) ;; *) die "CC_BRIDGE_BACKEND in $ENV_FILE is not cli or sdk" ;; esac
+  if [ "$BACKEND" = sdk ] && [ "$NO_SERVICE" -eq 1 ]; then
+    die "--backend sdk needs the service (drop --no-service)"
+  fi
   preflight
   choose_tunnel
   install_packages
@@ -892,15 +909,17 @@ main() {
   fi
   ensure_claude
   if [ "$NO_SERVICE" -eq 0 ]; then write_env; fi
-  if [ "$BACKEND" = sdk ]; then
-    [ "$NO_SERVICE" -eq 0 ] || die "--backend sdk needs the service (drop --no-service)"
-    env_set CC_BRIDGE_BACKEND sdk
-    env_set CC_BRIDGE_SDK_HOST "$SDK_HOST_PATH"
-    env_set CC_BRIDGE_NODE "$NODE"
-  else
-    [ "$NO_SERVICE" -eq 1 ] || env_set CC_BRIDGE_BACKEND "$BACKEND"
-  fi
+  # Check the new binary with the selected backend before persisting the
+  # backend into the env file: a failed check must leave the old service's
+  # config intact. The check below applies the same values inline.
   check_binary
+  if [ "$NO_SERVICE" -eq 0 ]; then
+    env_set CC_BRIDGE_BACKEND "$BACKEND"
+    if [ "$BACKEND" = sdk ]; then
+      env_set CC_BRIDGE_SDK_HOST "$SDK_HOST_PATH"
+      env_set CC_BRIDGE_NODE "$NODE"
+    fi
+  fi
   install_binary
   if [ "$NO_SERVICE" -eq 0 ]; then
     install_service
