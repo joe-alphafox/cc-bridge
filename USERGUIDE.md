@@ -182,7 +182,7 @@ Environment variables are used as fallbacks when flags are not provided.
 
 - **System prompt:** by default Claude Code's own system prompt is kept and the client's is appended (`--system-prompt claude_code`); `--system-prompt client` gives the client's only, as the CLI backend always does.
 - **Conversation:** the next user message goes to the same Claude Code process, as do tool results; an edited history or changed settings gets a new process (from the transcript).
-- **Requirements:** Node 20+, `make sdk-host` and, on Linux, bubblewrap (the SDK backend uses the same bwrap sandbox as the CLI backend: the SDK host and all its sessions share one neutral namespace — `/work`, `/home/user`, hostname `bridge`). `CC_BRIDGE_SANDBOX=off` is only for development without bubblewrap. `/usage` is not available.
+- **Requirements:** Node 20+, `make sdk-host` (or `./install.sh --backend sdk`, which installs Node when needed and manages `sdk-host`) and, on Linux, bubblewrap (the SDK backend uses the same bwrap sandbox as the CLI backend: the SDK host and all its sessions share one neutral namespace — `/work`, `/home/user`, hostname `bridge`). `CC_BRIDGE_SANDBOX=off` is only for development without bubblewrap. `/usage` is not available.
 - **Subscription token:** a long-lived token from `claude setup-token` can be given instead of the config-dir login via `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` can be passed the same way to use another endpoint.
 
 See the [SDK backend section](README.md#sdk-backend) for the full comparison.

@@ -156,7 +156,7 @@ The installer sets up everything as a systemd user service, with the CLI sandbox
 
    With a tunnel the bridge is public: the API key is always required (one is added if missing). Consider [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) in front of it as well.
 
-Run it again to upgrade. Other options: `--host ADDR` and `--port N` (written to the env file), `--ref BRANCH`, `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`.
+Run it again to upgrade. Other options: `--host ADDR` and `--port N` (written to the env file), `--ref BRANCH`, `--backend sdk` (install the SDK backend and its `sdk-host`), `--no-service` (binary only), `--skip-packages`, `--no-login`, `--prefix DIR`; see `./install.sh --help`. With `--backend sdk`, the installer downloads a checksum-verified Node 22.22.1 when Node 20+ is missing (override with `CC_BRIDGE_NODE_VERSION`), runs `npm ci` for `sdk-host` under `~/.local/share/cc-bridge/sdk-host`, and writes `CC_BRIDGE_BACKEND`, `CC_BRIDGE_SDK_HOST` and `CC_BRIDGE_NODE` to `~/.config/cc-bridge/env`.
 
 ### Linux: many machines, one subdomain each
 
@@ -383,6 +383,9 @@ By default the bridge runs the Claude CLI. With `--backend sdk` it runs Claude C
 ```bash
 make build sdk-host        # sdk-host installs the SDK with its own Claude Code (Node 20+)
 ./build/ccbridge --backend sdk
+
+# or install it as a systemd user service (with Node and sdk-host managed by the installer)
+./install.sh --backend sdk --tunnel none
 ```
 
 Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). The SDK sessions use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. Both backends run the machine's Claude Code CLI — `CLAUDE_CLI_PATH` when set, else `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` (the same search Cindy does on Linux). The SDK backend never falls back to the Claude Code copy bundled with the Agent SDK, so the bridge and Cindy run the same CLI version on a machine. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
