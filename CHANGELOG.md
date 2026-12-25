@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- SDK backend (`--backend sdk`): Claude Code is run by the official Claude Agent SDK instead of `claude -p`. The bridge's API is the same; the CLI backend stays the default.
+- The SDK backend keeps Claude Code's own system prompt and appends the client's, as Cindy does. `--system-prompt client` gives the model the client's prompt only; the CLI backend still does that by default.
+- The SDK backend runs the machine's Claude Code CLI, like the CLI backend and Cindy: `CLAUDE_CLI_PATH` when set, else `claude` on PATH, then `~/.local/bin/claude` and the other usual install directories; it never uses the CLI bundled with the Agent SDK. Both backends therefore run the same CLI version on a machine.
+- The SDK backend logs in with the machine's Claude Code subscription login (the same login as the CLI backend) and identifies as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. It does not read or pass API-key credentials or third-party provider settings (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, API-key helpers, Bedrock/Vertex/Foundry, ...), even through `CC_BRIDGE_CLI_ENV_KEEP`, and it stops a session whose init line reports an API-key login instead of running it as Claude Desktop. A `claude setup-token` subscription token, or another API endpoint, can be passed through that variable.
+- The SDK backend runs in the same Linux bubblewrap sandbox as the CLI backend: the SDK host and all its Claude Code sessions share one neutral namespace (working directory `/work`, home `/home/user`, hostname `bridge`, private `/tmp`, only the shared Claude login and the bridge transcripts). `CC_BRIDGE_SANDBOX=off` remains only for development without bubblewrap. The SDK backend does not serve `/usage`, and `install.sh` does not install it.
+- With the SDK backend, a conversation keeps its Claude Code process between user messages (`CC_BRIDGE_RESIDENT_MAX`, default 16, `0` off; `CC_BRIDGE_RESIDENT_TTL`, default 30m; `mode=resident` in the log, `resident` on `/stats`). The defaults mirror the idle limits Cindy applies to remote-agent sessions (16 per device, 30m idle). A request goes to that process only when its history, system prompt, tools, `max_tokens` and effort are what the process holds; anything else resumes the transcript or a session file in a new process.
+- `install.sh --backend sdk` installs the SDK backend: Node 20+ (downloads a checksum-verified Node 22.22.1 if needed), `sdk-host` with its npm dependencies under `~/.local/share/cc-bridge/sdk-host`, and writes `CC_BRIDGE_BACKEND`, `CC_BRIDGE_SDK_HOST` and `CC_BRIDGE_NODE` to the service env file.
+
+### Fixed
+- The SDK backend's self-check and `/health` now verify `claude auth status --json`: initializing the SDK reports models without an API call, so an expired or missing subscription login used to leave `/health` at 200 and fail only real messages.
+- Two simultaneous requests for the same resident conversation can no longer both resume and write the same transcript. Only the request that removes the resident run may use its transcript; a request that lost the claim falls back to a session file.
+- A failed `install.sh --backend sdk` upgrade no longer deletes the working SDK host or switches the service env to SDK before the new binary passes `-check`: `sdk-host` is staged and swapped after `npm ci`, and the backend values are written only after the check succeeds. `--backend sdk --no-service` now fails before doing any work.
+
 ## 0.13.5
 
 ### Fixed

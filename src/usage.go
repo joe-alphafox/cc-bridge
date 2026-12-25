@@ -180,6 +180,11 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
 		return
 	}
+	if s.cfg.SDK != nil {
+		// The SDK's usage API is experimental and not mapped here yet.
+		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "The SDK backend does not serve /usage yet")
+		return
+	}
 	u := s.usage
 	u.fetchMu.Lock()
 	defer u.fetchMu.Unlock()

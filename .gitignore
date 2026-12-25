@@ -30,3 +30,6 @@ Thumbs.db
 .env
 .env.local
 Certificates.p12
+
+# Agent SDK host packages
+sdk-host/node_modules/

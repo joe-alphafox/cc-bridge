@@ -143,6 +143,7 @@ func runWebSearch(ctx context.Context, cfg Config, u *usageTracker, spec runSpec
 	}
 	watch := p.watchSilence(cfg.SilenceTimeout)
 	defer watch.stop()
+	defer p.limitTurn(cfg.CLITimeout)()
 	errKind := "" // error kind of the last assistant line
 	for {
 		line, err := p.next()

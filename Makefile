@@ -1,4 +1,4 @@
-.PHONY: build clean test run install install-service
+.PHONY: build clean test test-sdk sdk-host run install install-service
 
 # Binary name
 BINARY=ccbridge
@@ -31,6 +31,14 @@ test:
 # Run integration tests (requires authenticated Claude CLI)
 test-integration:
 	go test -tags=integration -v ./src/...
+
+# Install the Claude Agent SDK and its Node dependencies for --backend sdk (needs Node 20+)
+sdk-host:
+	cd sdk-host && npm ci --no-audit --no-fund
+
+# Test the SDK backend: the real SDK and Claude Code against a local stand-in for the API (no account, no cost)
+test-sdk:
+	go test -tags=sdk -run TestSDK_ -v ./src/...
 
 # Clean build artifacts
 clean:

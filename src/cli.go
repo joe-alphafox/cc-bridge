@@ -44,7 +44,18 @@ type Config struct {
 	// TranscriptFlush bounds the wait for the CLI to write a reply to its
 	// transcript (0: defaultTranscriptFlush; tests shorten it).
 	TranscriptFlush time.Duration
-	ProjectsDir     string // host directory where the CLI starts the transcripts of new sessions
+	ProjectsDir     string        // host directory where the CLI starts the transcripts of new sessions
+	SDK             *sdkBackend   // run Claude Code through the Agent SDK (nil: the CLI backend)
+	ResidentMax     int           // SDK backend: most sessions kept alive between user turns (0: off)
+	ResidentTTL     time.Duration // how long such a session waits for the next user message
+}
+
+// backend names how the bridge runs Claude Code.
+func (c Config) backend() string {
+	if c.SDK != nil {
+		return backendSDK
+	}
+	return backendCLI
 }
 
 // cliWorkDir is the CLI's working directory as the CLI sees it.
@@ -424,10 +435,17 @@ func (l cliLine) resultError() *apiError {
 	return newAPIError(status, l.APIErrorType, msg)
 }
 
-// cliProcess is a running Claude CLI.
+// lineReader is where a cliProcess's output lines come from.
+type lineReader interface {
+	ReadBytes(delim byte) ([]byte, error)
+}
+
+// cliProcess is a running Claude CLI, started by the bridge (cmd) or by the
+// Agent SDK (sdk).
 type cliProcess struct {
 	cmd     *exec.Cmd
-	out     *bufio.Reader
+	sdk     *sdkSession
+	out     lineReader
 	stdin   io.WriteCloser // open while the CLI may send control requests
 	tools   []mcpTool      // served to the CLI's SDK MCP requests
 	stderr  *tailBuffer
@@ -452,15 +470,28 @@ type cliProcess struct {
 
 	progress int // stream events and results relayed so far
 
-	silent atomic.Bool // killed by watchSilence
-
 	afterExit func() // removes files nobody else owns, or nil
+
+	// SDK sessions kept between user turns (resident.go).
+	settings string // residentSettings the session was started with
+	turns    int    // user turns answered so far
+
+	silent  atomic.Bool // killed by watchSilence
+	expired atomic.Bool // killed by limitTurn
 }
 
 // startCLI launches the CLI for spec. The process is not tied to a request
 // (a parked CLI outlives it): whoever drives it cancels it when its client
 // goes away.
 func startCLI(cfg Config, spec runSpec) (*cliProcess, error) {
+	if cfg.SDK != nil {
+		p, err := cfg.SDK.start(cfg, spec)
+		if err != nil {
+			return nil, err
+		}
+		p.settings = residentSettings(spec)
+		return p, nil
+	}
 	stdin, err := initRequest(spec)
 	if err != nil {
 		return nil, newAPIError(500, "api_error", "building the initialize request: "+err.Error())
@@ -601,10 +632,21 @@ func (p *cliProcess) next() (cliLine, error) {
 					line.raw = append([]byte(nil), raw...)
 					if line.Subtype == "init" {
 						var init struct {
-							Tools     []string `json:"tools"`
-							SessionID string   `json:"session_id"`
+							Tools        []string `json:"tools"`
+							SessionID    string   `json:"session_id"`
+							APIKeySource string   `json:"apiKeySource"`
 						}
 						if json.Unmarshal(raw, &init) == nil {
+							// The SDK backend is for the subscription login:
+							// apiKeySource is "none" for OAuth (or the legacy
+							// "oauth"). API-key logins would otherwise run
+							// with Claude Desktop's identity.
+							if p.sdk != nil && !isSubscriptionCredential(init.APIKeySource) {
+								log.Printf("SDK session uses credential %q instead of the subscription login, stopping it", init.APIKeySource)
+								p.kill()
+								return cliLine{}, errSubscriptionLogin
+							}
+							debugLog("Session %s credential source: %q", init.SessionID, init.APIKeySource)
 							p.initTools = init.Tools
 							if init.SessionID != "" {
 								p.sessionID = init.SessionID
@@ -656,16 +698,48 @@ func (p *cliProcess) initResponse(line cliLine) bool {
 	return true
 }
 
+// isSubscriptionCredential reports whether the API credential an SDK session
+// reported in its init line is the Claude Code subscription login. An OAuth
+// login reports "none"; "oauth" is a legacy value. API keys, apiKeyHelper and
+// /login managed keys report something else.
+func isSubscriptionCredential(apiKeySource string) bool {
+	return apiKeySource == "none" || apiKeySource == "oauth"
+}
+
+// errSubscriptionLogin stops an SDK session that authenticates with an API
+// key: the SDK backend runs with the subscription login and claude-desktop's
+// identity, as the CLI backend does with the machine's login.
+var errSubscriptionLogin = errors.New("the SDK backend needs the Claude Code subscription login; API key credentials are not accepted")
+
 // wait waits for the process to exit (idempotent) and returns its error.
 func (p *cliProcess) wait() error {
 	p.once.Do(func() {
-		p.waitErr = p.cmd.Wait()
+		if p.sdk != nil {
+			p.waitErr = p.sdk.wait()
+			io.WriteString(p.stderr, p.sdk.stderrText())
+		} else {
+			p.waitErr = p.cmd.Wait()
+		}
 		if p.afterExit != nil {
 			p.afterExit()
 		}
 		p.cancel()
 	})
 	return p.waitErr
+}
+
+// limitTurn kills an SDK session whose reply takes longer than limit
+// (CLITimeout), and returns what ends the watch. A CLI has its limit from the
+// start; a session also waits for its client between turns, which must not
+// count.
+func (p *cliProcess) limitTurn(limit time.Duration) func() bool {
+	if p.sdk == nil || limit <= 0 {
+		return func() bool { return false }
+	}
+	return time.AfterFunc(limit, func() {
+		p.expired.Store(true)
+		p.kill()
+	}).Stop
 }
 
 // silenceWatch kills a CLI that prints nothing before the API's reply starts.
@@ -717,6 +791,10 @@ func (p *cliProcess) stop() {
 
 // kill sends SIGKILL to the CLI, without reaping it.
 func (p *cliProcess) kill() {
+	if p.sdk != nil {
+		p.sdk.close()
+		return
+	}
 	// Kill the CLI itself first: killing bwrap leaves it running, and the
 	// SIGTERM of cancel lets it end the turn gracefully, which writes an
 	// aborted tool result for a pending permission request to its transcript.
@@ -740,7 +818,7 @@ func (p *cliProcess) exitError() *apiError {
 	if p.silent.Load() {
 		return newAPIError(504, "timeout_error", "Claude CLI did not start a reply in time")
 	}
-	if errors.Is(p.ctx.Err(), context.DeadlineExceeded) {
+	if p.expired.Load() || errors.Is(p.ctx.Err(), context.DeadlineExceeded) {
 		return newAPIError(504, "timeout_error", "Claude CLI timed out")
 	}
 	// stderr and the exit status can name local paths and settings, so they

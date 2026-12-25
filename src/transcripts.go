@@ -50,7 +50,8 @@ type transcriptEntry struct {
 	path      string
 	ok        bool
 	ready     chan struct{}
-	parkCalls string // calls of the parked CLI still writing to it, or ""
+	parkCalls string       // calls of the parked CLI still writing to it, or ""
+	resident  *residentRun // the resident session still writing to it, or nil
 	created   time.Time
 	timer     *time.Timer
 }
@@ -88,8 +89,8 @@ func (ts *transcriptStore) enabled() bool { return ts != nil && ts.max > 0 }
 
 // add registers a pending entry for key (its file follows with resolve) and
 // evicts the oldest entries beyond max.
-func (ts *transcriptStore) add(key, parkCalls string) *transcriptEntry {
-	e := &transcriptEntry{key: key, ready: make(chan struct{}), parkCalls: parkCalls, created: time.Now()}
+func (ts *transcriptStore) add(key, parkCalls string, resident *residentRun) *transcriptEntry {
+	e := &transcriptEntry{key: key, ready: make(chan struct{}), parkCalls: parkCalls, resident: resident, created: time.Now()}
 	var drop []*transcriptEntry
 	ts.mu.Lock()
 	if old := ts.entries[key]; old != nil {
@@ -291,11 +292,12 @@ func replyMessage(resp *AnthropicResponse) (Message, error) {
 // for the next request of the conversation.
 type transcriptTicket struct {
 	model       string
+	system      string // SDK backend: the system prompt (see key)
 	nativeTools bool
 	messages    []Message // the request's messages (system messages folded)
-	// lost: the request goes to a parked CLI whose transcript is gone
-	// (evicted, expired or never written). The CLI appends to a new file that
-	// lacks what came before, so that file is not kept.
+	// lost: the request goes to a waiting process whose transcript is gone
+	// (evicted, expired or never written). The process appends to a new file
+	// that lacks what came before, so that file is not kept.
 	lost bool
 
 	// path is the session file the run resumes ("" for a first message);
@@ -309,6 +311,18 @@ type transcriptTicket struct {
 	mu         sync.Mutex
 	handedOver bool
 	sessionIDs []string // sessions the runs started (to find first-turn files)
+}
+
+// key is the conversationKey of messages. An SDK session keeps the system
+// prompt recorded in its transcript, so there a conversation whose system
+// prompt changed is another one.
+func (t *transcriptTicket) key(messages []Message) string {
+	key := conversationKey(t.model, t.nativeTools, messages)
+	if t.system != "" {
+		sum := sha256.Sum256([]byte(key + t.system))
+		key = hex.EncodeToString(sum[:])
+	}
+	return key
 }
 
 // handOver marks the files as owned by the store (or a parked run).

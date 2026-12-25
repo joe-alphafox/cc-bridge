@@ -37,6 +37,10 @@ TUNNEL_NAME="cc-bridge"
 TUNNEL_TOKEN_FILE=""
 TUNNEL_UNIT="cc-bridge-tunnel.service"
 TUNNEL_MARK="# Managed by cc-bridge install.sh"
+BACKEND=""
+NODE=""
+NPM=""
+SDK_HOST_PATH=""
 
 usage() {
   cat <<'EOF'
@@ -49,9 +53,11 @@ Usage: install.sh [options]
   --ref REF          branch or tag to build when cloning (default: main)
   --repo URL         repository to clone (default: joe-alphafox/cc-bridge)
   --src-dir DIR      build this checkout instead of cloning
+  --backend BACKEND  how Claude Code runs: cli (default) or sdk (Claude Agent
+                     SDK; installs sdk-host and needs Node 20+)
   --prefix DIR       install under DIR/bin and DIR/share/cc-bridge (default: ~/.local)
   --skip-packages    do not install system packages (only check them)
-  --no-service       build, check and install the binary only (no systemd service)
+  --no-service       build, check and install the binary only (no systemd service; not with --backend sdk)
   --no-login         do not start the Claude login when the CLI is logged out
   --tunnel VALUE     Cloudflare Tunnel for a public HTTPS URL:
                        quick     anonymous trycloudflare.com URL, no account
@@ -104,6 +110,7 @@ parse_args() {
       --ref) REF="${2:?--ref needs a value}"; shift 2 ;;
       --repo) REPO_URL="${2:?--repo needs a value}"; shift 2 ;;
       --src-dir) SRC_DIR="${2:?--src-dir needs a value}"; shift 2 ;;
+      --backend) BACKEND="${2:?--backend needs a value}"; shift 2 ;;
       --prefix) PREFIX="${2:?--prefix needs a value}"; shift 2 ;;
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       --no-service) NO_SERVICE=1; shift ;;
@@ -123,6 +130,7 @@ parse_args() {
     validate_tunnel
   fi
   [[ "$TUNNEL_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "--tunnel-name: use letters, digits, '.', '_' and '-'"
+  case "$BACKEND" in ""|cli|sdk) ;; *) die "--backend: use cli or sdk" ;; esac
   if [ -n "$TUNNEL_TOKEN_FILE" ]; then
     case "$TUNNEL" in
       ""|none|quick) die "--tunnel-token-file needs --tunnel HOSTNAME (the public hostname of that tunnel)" ;;
@@ -326,6 +334,71 @@ build() {
   ok "$NEW_VERSION"
 }
 
+# ensure_node finds a Node.js 20+ for the SDK backend, downloading a
+# checksum-verified Node release into $DATA_DIR/node when none is installed.
+ensure_node() {
+  step "Node.js"
+  local c v
+  for c in "${CC_BRIDGE_NODE:-}" "$(command -v node 2>/dev/null || true)" \
+      "$DATA_DIR/node/bin/node" "$HOME/.local/bin/node" "/usr/local/bin/node"; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    v="$("$c" -v 2>/dev/null | sed 's/^v//')"
+    if [ -n "$v" ] && version_ge "$v" "20.0.0"; then
+      NODE="$c"
+      NPM="$(dirname "$c")/npm"
+      [ -x "$NPM" ] || NPM="$(command -v npm 2>/dev/null || true)"
+      [ -n "$NPM" ] || die "found node $c but no npm beside it; install npm"
+      ok "node $v ($c)"
+      return
+    fi
+  done
+
+  local nodever="${CC_BRIDGE_NODE_VERSION:-22.22.1}" narch name url tmp sum
+  case "$GOARCH" in
+    amd64) narch=x64 ;;
+    arm64) narch=arm64 ;;
+    *) die "no Node.js build for $GOARCH" ;;
+  esac
+  name="node-v${nodever}-linux-${narch}"
+  url="https://nodejs.org/dist/v${nodever}/${name}.tar.gz"
+  info "node >= 20 not found; downloading $nodever to $DATA_DIR/node"
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "$tmp/$name.tar.gz" "$url" || { rm -rf "$tmp"; die "cannot download $url"; }
+  sum="$(curl -fsSL "https://nodejs.org/dist/v${nodever}/SHASUMS256.txt" | awk -v f="$name.tar.gz" '$2 == f { print $1 }')"
+  [ -n "$sum" ] || { rm -rf "$tmp"; die "cannot read the Node checksum for $name.tar.gz"; }
+  if ! echo "$sum  $tmp/$name.tar.gz" | sha256sum -c --quiet -; then
+    rm -rf "$tmp"
+    die "checksum mismatch for $url"
+  fi
+  rm -rf "$DATA_DIR/node"
+  mkdir -p "$DATA_DIR/node"
+  tar -xzf "$tmp/$name.tar.gz" -C "$DATA_DIR/node" --strip-components=1 || { rm -rf "$tmp"; die "cannot unpack $name"; }
+  rm -rf "$tmp"
+  NODE="$DATA_DIR/node/bin/node"
+  NPM="$DATA_DIR/node/bin/npm"
+  ok "node $("$NODE" -v) ($NODE, checksum verified)"
+}
+
+# prepare_sdk_host installs the Node Agent SDK host under $DATA_DIR/sdk-host.
+prepare_sdk_host() {
+  step "SDK host"
+  SDK_HOST_PATH="$DATA_DIR/sdk-host/host.mjs"
+  local new="$DATA_DIR/sdk-host.new" old="$DATA_DIR/sdk-host"
+  # Install beside the old host and swap only after npm ci succeeds; a failed
+  # upgrade must leave the working SDK host in place.
+  rm -rf "$new"
+  mkdir -p "$new"
+  cp "$SRC_DIR/sdk-host/package.json" "$SRC_DIR/sdk-host/package-lock.json" "$SRC_DIR/sdk-host/host.mjs" "$new/"
+  info "installing the Agent SDK (npm ci)"
+  if ! (cd "$new" && PATH="$(dirname "$NODE"):$PATH" "$NPM" ci --no-audit --no-fund); then
+    rm -rf "$new"
+    die "npm ci failed in $new (the previous SDK host was left in place)"
+  fi
+  rm -rf "$old"
+  mv "$new" "$old"
+  ok "$SDK_HOST_PATH"
+}
+
 find_claude() {
   CLAUDE="$(command -v claude 2>/dev/null || true)"
   [ -n "$CLAUDE" ] || { [ -x "$HOME/.local/bin/claude" ] && CLAUDE="$HOME/.local/bin/claude"; } || true
@@ -416,8 +489,15 @@ choose_tunnel() {
 check_binary() {
   step "Checking the new binary"
   local out
-  # Same settings as the service: the env file decides the sandbox mode.
-  if ! out=$( (set -a; [ -f "$ENV_FILE" ] && . "$ENV_FILE"; set +a; "$BUILD_DIR/ccbridge" -check) 2>&1); then
+  # Same settings as the service: the env file decides the sandbox mode. The
+  # selected backend is applied inline (not written to the env file until the
+  # check succeeds, so a failed upgrade cannot change the old service).
+  if ! out=$( (set -a; [ -f "$ENV_FILE" ] && . "$ENV_FILE"; set +a;
+      export CC_BRIDGE_BACKEND="$BACKEND"
+      if [ "$BACKEND" = sdk ]; then
+        export CC_BRIDGE_SDK_HOST="$SDK_HOST_PATH" CC_BRIDGE_NODE="$NODE"
+      fi
+      "$BUILD_DIR/ccbridge" -check) 2>&1); then
     printf '%s\n' "$out" >&2
     die "the new binary cannot run the Claude CLI (nothing was replaced)"
   fi
@@ -808,6 +888,14 @@ summary() {
 main() {
   trap 'rm -rf "${BUILD_DIR:-}"' EXIT
   parse_args "$@"
+  if [ -z "$BACKEND" ]; then
+    BACKEND="$(env_get CC_BRIDGE_BACKEND || true)"
+    BACKEND="${BACKEND:-cli}"
+  fi
+  case "$BACKEND" in cli|sdk) ;; *) die "CC_BRIDGE_BACKEND in $ENV_FILE is not cli or sdk" ;; esac
+  if [ "$BACKEND" = sdk ] && [ "$NO_SERVICE" -eq 1 ]; then
+    die "--backend sdk needs the service (drop --no-service)"
+  fi
   preflight
   choose_tunnel
   install_packages
@@ -815,8 +903,23 @@ main() {
   get_source
   ensure_go
   build
+  if [ "$BACKEND" = sdk ]; then
+    ensure_node
+    prepare_sdk_host
+  fi
   ensure_claude
+  if [ "$NO_SERVICE" -eq 0 ]; then write_env; fi
+  # Check the new binary with the selected backend before persisting the
+  # backend into the env file: a failed check must leave the old service's
+  # config intact. The check below applies the same values inline.
   check_binary
+  if [ "$NO_SERVICE" -eq 0 ]; then
+    env_set CC_BRIDGE_BACKEND "$BACKEND"
+    if [ "$BACKEND" = sdk ]; then
+      env_set CC_BRIDGE_SDK_HOST "$SDK_HOST_PATH"
+      env_set CC_BRIDGE_NODE "$NODE"
+    fi
+  fi
   install_binary
   if [ "$NO_SERVICE" -eq 0 ]; then
     install_service

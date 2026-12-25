@@ -25,6 +25,8 @@ func main() {
 	allowNoAuthFlag := flag.Bool("allow-unauthenticated", false, "Allow binding a non-loopback address without an API key (env CC_BRIDGE_ALLOW_UNAUTHENTICATED=true)")
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
 	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: bwrap (bubblewrap, Linux) or off (default: bwrap on Linux, off elsewhere; env CC_BRIDGE_SANDBOX)")
+	backendFlag := flag.String("backend", "", "How to run Claude Code: cli (default; the Claude CLI) or sdk (the Claude Agent SDK); both use the machine's subscription login (env CC_BRIDGE_BACKEND)")
+	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: claude_code (default; Claude Code's own system prompt, then the client's) or client (only the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
 	checkFlag := flag.Bool("check", false, "Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -61,11 +63,55 @@ func main() {
 	}
 	defer removeInstance(instanceDir)
 
-	cliPath := getEnvOrDefault("CLAUDE_CLI_PATH", "claude")
+	backend := firstNonEmpty(*backendFlag, os.Getenv("CC_BRIDGE_BACKEND"), backendCLI)
+	systemPrompt := firstNonEmpty(*systemPromptFlag, os.Getenv("CC_BRIDGE_SYSTEM_PROMPT"))
+	// Both backends run the machine's Claude Code CLI (never the copy bundled
+	// with the Agent SDK, as Cindy too): CLAUDE_CLI_PATH, PATH, then the
+	// usual install directories.
+	cliPath, err := resolveClaudeCLI(os.Getenv("CLAUDE_CLI_PATH"))
+	if err != nil {
+		removeInstance(instanceDir)
+		log.Fatal(err)
+	}
+	sdk, err := sdkFromEnv(backend, systemPrompt, cliPath)
+	if err != nil {
+		removeInstance(instanceDir)
+		log.Fatal(err)
+	}
+	defer sdk.stop()
+
 	var sb *sandbox
-	switch mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS); mode {
+	mode := sandboxMode(*sandboxFlag, os.Getenv("CC_BRIDGE_SANDBOX"), runtime.GOOS)
+	switch mode {
+	case "bwrap":
+		if sb, err = newSandbox(instanceDir, sessionDir); err != nil {
+			removeInstance(instanceDir)
+			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", err)
+		}
 	case "off":
-		if *checkFlag {
+	default:
+		removeInstance(instanceDir)
+		log.Fatalf("Unknown sandbox mode %q (use bwrap or off)", mode)
+	}
+	if sdk != nil {
+		sdk.Sandbox = sb
+	}
+	if mode == "bwrap" {
+		version, perr := sb.probe(cliPath)
+		if perr != nil {
+			removeInstance(instanceDir)
+			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", perr)
+		}
+		log.Printf("Sandbox: bwrap (CLI %s, working directory %s)", version, sandboxWorkDir)
+	}
+	if *checkFlag {
+		if sdk != nil {
+			if _, cerr := sdk.host(); cerr != nil {
+				removeInstance(instanceDir)
+				log.Fatalf("The Agent SDK does not run: %v", cerr)
+			}
+			sdk.stop()
+		} else if mode == "off" {
 			out, cerr := exec.Command(cliPath, "--version").CombinedOutput()
 			if cerr != nil {
 				removeInstance(instanceDir)
@@ -73,27 +119,12 @@ func main() {
 			}
 			log.Printf("Sandbox: off (CLI %s)", strings.TrimSpace(string(out)))
 		}
-	case "bwrap":
-		if sb, err = newSandbox(instanceDir, sessionDir); err == nil {
-			var version string
-			if version, err = sb.probe(cliPath); err == nil {
-				log.Printf("Sandbox: bwrap (CLI %s, working directory %s)", version, sandboxWorkDir)
-			}
-		}
-		if err != nil {
-			removeInstance(instanceDir)
-			log.Fatalf("Sandbox bwrap unavailable: %v (CC_BRIDGE_SANDBOX=off runs the CLI without a sandbox)", err)
-		}
-	default:
-		removeInstance(instanceDir)
-		log.Fatalf("Unknown sandbox mode %q (use bwrap or off)", mode)
-	}
-	if *checkFlag {
 		removeInstance(instanceDir)
 		fmt.Println("OK")
 		os.Exit(0)
 	}
 
+	projectsDir := cliProjectsDir(sb)
 	srv := newServer(Config{
 		CLIPath:        cliPath,
 		CLITimeout:     getEnvDuration("CLAUDE_CLI_TIMEOUT", 0),
@@ -114,7 +145,10 @@ func main() {
 		ParkTTL:        getEnvDuration("CC_BRIDGE_PARK_TTL", 10*time.Minute),
 		TranscriptMax:  getEnvInt("CC_BRIDGE_TRANSCRIPT_MAX", 64),
 		TranscriptTTL:  getEnvDuration("CC_BRIDGE_TRANSCRIPT_TTL", time.Hour),
-		ProjectsDir:    cliProjectsDir(sb),
+		ProjectsDir:    projectsDir,
+		SDK:            sdk,
+		ResidentMax:    getEnvInt("CC_BRIDGE_RESIDENT_MAX", 16),
+		ResidentTTL:    getEnvDuration("CC_BRIDGE_RESIDENT_TTL", 30*time.Minute),
 	})
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
@@ -146,12 +180,21 @@ func main() {
 			log.Printf("Could not gracefully shutdown: %v", err)
 		}
 		srv.parks.closeAll()
+		srv.residents.closeAll()
 		srv.transcripts.closeAll()
 		close(done)
 	}()
 
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
+	if sdk != nil {
+		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s, CLI %s (system prompt: %s)", sdkEntrypoint, cliPath, sdk.SystemPrompt)
+		if srv.residents.enabled() {
+			log.Printf("Resident sessions: up to %d wait %v for the next user message", srv.cfg.ResidentMax, srv.residents.ttl)
+		} else {
+			log.Printf("Resident sessions: off")
+		}
+	}
 	if srv.parks.enabled() {
 		log.Printf("Parking: up to %d CLIs wait %v for client tool results", srv.cfg.ParkMax, srv.parks.ttl)
 	} else {

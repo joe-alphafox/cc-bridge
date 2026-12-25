@@ -297,6 +297,9 @@ func (p *cliProcess) mcpReply(raw json.RawMessage) map[string]interface{} {
 // requests for them are granted, and the following tools/call requests are
 // answered with them.
 func (p *cliProcess) deliver(results map[string]map[string]interface{}) error {
+	if p.sdk != nil {
+		return p.sdk.deliver(results) // the SDK host holds the requests
+	}
 	p.results = results
 	held := p.held[:0]
 	for _, h := range p.held {
