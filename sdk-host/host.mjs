@@ -109,6 +109,19 @@ function clientToolServer(tools, results) {
   return server;
 }
 
+// The Agent SDK sends the structured-output schema in its initialize request
+// and also as a --json-schema argv element. Linux limits one argv string to
+// 128 KiB, so keep the schema in initialize only, as the CLI backend does.
+function withoutJSONSchemaArgument(args) {
+  const filtered = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i].startsWith('--json-schema=')) continue;
+    if (args[i] === '--json-schema') { i++; continue; }
+    filtered.push(args[i]);
+  }
+  return filtered;
+}
+
 function sessionOptions(session, spec) {
   // Always the machine's Claude Code CLI (the bridge resolves it and passes
   // its path). Never the copy bundled with the Agent SDK: Cindy runs the
@@ -141,7 +154,7 @@ function sessionOptions(session, spec) {
     stderr: (data) => { session.stderr = (session.stderr + data).slice(-STDERR_TAIL); },
     pathToClaudeCodeExecutable: spec.executable,
     spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
-      const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const child = spawn(command, withoutJSONSchemaArgument(args), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.stderr.on('data', (data) => options.stderr(String(data)));
       session.child = child;
       if (session.closed) child.kill('SIGKILL');

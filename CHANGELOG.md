@@ -13,6 +13,9 @@
 - `install.sh --backend sdk` installs the SDK backend: Node 20+ (downloads a checksum-verified Node 22.22.1 if needed), `sdk-host` with its npm dependencies under `~/.local/share/cc-bridge/sdk-host`, and writes `CC_BRIDGE_BACKEND`, `CC_BRIDGE_SDK_HOST` and `CC_BRIDGE_NODE` to the service env file.
 
 ### Fixed
+- The SDK backend now recreates the shared work directory before opening a session. Like the CLI path fixed in 0.13.4, a missing directory after `/tmp` cleanup used to fail every request until the bridge restarted.
+- The SDK backend's self-check now requires a subscription login (`claude.ai` or `oauth_token`) instead of accepting an API-key login that its sessions strip, and it checks the same required Claude CLI flags as the CLI backend. A CLI upgrade missing a flag or an API-key-only setup no longer leaves `/health` at 200 while requests fail.
+- The Agent SDK also put a structured-output JSON schema on the command line as one `--json-schema` argument. The SDK backend now drops that copy and keeps the schema in the initialize request, so a large schema no longer hits Linux's 128 KiB argument limit.
 - The SDK backend's self-check and `/health` now verify `claude auth status --json`: initializing the SDK reports models without an API call, so an expired or missing subscription login used to leave `/health` at 200 and fail only real messages.
 - Two simultaneous requests for the same resident conversation can no longer both resume and write the same transcript. Only the request that removes the resident run may use its transcript; a request that lost the claim falls back to a session file.
 - A failed `install.sh --backend sdk` upgrade no longer deletes the working SDK host or switches the service env to SDK before the new binary passes `-check`: `sdk-host` is staged and swapped after `npm ci`, and the backend values are written only after the check succeeds. `--backend sdk --no-service` now fails before doing any work.

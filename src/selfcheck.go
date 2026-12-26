@@ -27,7 +27,14 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 	defer cancel()
 
 	if s.cfg.SDK != nil {
+		cli := s.cfg.SDK.Executable
+		if strings.TrimSpace(cli) == "" {
+			cli = s.cfg.CLIPath
+		}
 		if err := s.checkSDKLogin(ctx); err != nil {
+			return "", err
+		}
+		if _, err := checkCLICompatibility(ctx, cli); err != nil {
 			return "", err
 		}
 		models, err := s.refreshModels(ctx)
@@ -37,13 +44,28 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 		return fmt.Sprintf("Agent SDK, %d models available", len(models)), nil
 	}
 
-	version, err := exec.CommandContext(ctx, s.cfg.CLIPath, "--version").Output()
+	version, err := checkCLICompatibility(ctx, s.cfg.CLIPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot run %s --version: %v", s.cfg.CLIPath, err)
+		return "", err
 	}
-	help, err := exec.CommandContext(ctx, s.cfg.CLIPath, "--help").CombinedOutput()
+	models, err := s.refreshModels(ctx)
 	if err != nil {
-		return "", fmt.Errorf("cannot run %s --help: %v", s.cfg.CLIPath, err)
+		return "", fmt.Errorf("Claude CLI %s cannot list models (logged in?): %v", version, err)
+	}
+	return fmt.Sprintf("Claude CLI %s, %d models available", version, len(models)), nil
+}
+
+// checkCLICompatibility checks the flags the bridge passes to Claude Code and
+// returns the CLI version. The SDK backend runs the same CLI, so it must pass
+// this check too; an SDK initialize alone does not exercise every optional flag.
+func checkCLICompatibility(ctx context.Context, cliPath string) (string, error) {
+	version, err := exec.CommandContext(ctx, cliPath, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("cannot run %s --version: %v", cliPath, err)
+	}
+	help, err := exec.CommandContext(ctx, cliPath, "--help").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("cannot run %s --help: %v", cliPath, err)
 	}
 	var missing []string
 	for _, f := range requiredCLIFlags {
@@ -51,17 +73,13 @@ func (s *server) selfCheck(ctx context.Context) (string, error) {
 			missing = append(missing, f)
 		}
 	}
-	if !supportsThinkingDisplay(ctx, s.cfg.CLIPath) {
+	if !supportsThinkingDisplay(ctx, cliPath) {
 		missing = append(missing, "--thinking-display")
 	}
 	if len(missing) > 0 {
 		return "", fmt.Errorf("Claude CLI %s lacks flags the bridge needs: %s", strings.TrimSpace(string(version)), strings.Join(missing, " "))
 	}
-	models, err := s.refreshModels(ctx)
-	if err != nil {
-		return "", fmt.Errorf("Claude CLI %s cannot list models (logged in?): %v", strings.TrimSpace(string(version)), err)
-	}
-	return fmt.Sprintf("Claude CLI %s, %d models available", strings.TrimSpace(string(version)), len(models)), nil
+	return strings.TrimSpace(string(version)), nil
 }
 
 // runSelfCheck runs the self-check, logs and stores the result (served on
@@ -116,7 +134,8 @@ func (s *server) checkSDKLogin(ctx context.Context) error {
 	}
 	out, err := exec.CommandContext(ctx, cli, "auth", "status", "--json").Output()
 	var status struct {
-		LoggedIn bool `json:"loggedIn"`
+		LoggedIn   bool   `json:"loggedIn"`
+		AuthMethod string `json:"authMethod"`
 	}
 	jerr := json.Unmarshal(out, &status)
 	if jerr == nil && !status.LoggedIn {
@@ -127,6 +146,12 @@ func (s *server) checkSDKLogin(ctx context.Context) error {
 	}
 	if jerr != nil {
 		return fmt.Errorf("Claude Code login check returned unexpected output: %v", jerr)
+	}
+	// The SDK sessions strip API-key credentials; a status that only means an
+	// API key is present would otherwise make /health OK while every session
+	// has no usable login.
+	if status.AuthMethod != "claude.ai" && status.AuthMethod != "oauth_token" {
+		return fmt.Errorf("Claude Code is logged in with auth method %q; the SDK backend needs a subscription login (run `claude auth login` or use CLAUDE_CODE_OAUTH_TOKEN)", status.AuthMethod)
 	}
 	return nil
 }
