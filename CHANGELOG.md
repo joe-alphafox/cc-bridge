@@ -13,6 +13,7 @@
 - `install.sh --backend sdk` installs the SDK backend: Node 20+ (downloads a checksum-verified Node 22.22.1 if needed), `sdk-host` with its npm dependencies under `~/.local/share/cc-bridge/sdk-host`, and writes `CC_BRIDGE_BACKEND`, `CC_BRIDGE_SDK_HOST` and `CC_BRIDGE_NODE` to the service env file.
 
 ### Fixed
+- A Claude Code client already sends Claude Code's official system prompt. With the SDK backend's default `claude_code` prompt mode, the bridge appended that prompt after Claude Code's own preset, sending the official instructions twice; it now uses the client's Claude Code prompt alone. Generic API clients still get the preset with their system prompt appended.
 - The SDK backend now recreates the shared work directory before opening a session. Like the CLI path fixed in 0.13.4, a missing directory after `/tmp` cleanup used to fail every request until the bridge restarted.
 - The SDK backend's self-check now requires a subscription login (`claude.ai` or `oauth_token`) instead of accepting an API-key login that its sessions strip, and it checks the same required Claude CLI flags as the CLI backend. A CLI upgrade missing a flag or an API-key-only setup no longer leaves `/health` at 200 while requests fail.
 - The Agent SDK also put a structured-output JSON schema on the command line as one `--json-schema` argument. The SDK backend now drops that copy and keeps the schema in the initialize request, so a large schema no longer hits Linux's 128 KiB argument limit.

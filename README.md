@@ -335,7 +335,7 @@ Anthropic API
 | `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
 | `--backend` | `cli` | How Claude Code runs: `cli` (the Claude CLI) or `sdk` (the Claude Agent SDK); both use the machine's Claude Code subscription login (see [SDK backend](#sdk-backend)) |
-| `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` keeps Claude Code's own system prompt and appends the client's; `client` gives the client's only. The CLI backend always uses the client's |
+| `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` keeps Claude Code's own system prompt and appends a generic client prompt; when the client already sends Claude Code's official prompt, it uses that prompt once. `client` gives the client's only. The CLI backend always uses the client's |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
@@ -396,7 +396,7 @@ Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does
 | Identity | `claude -p` | Claude Desktop (`claude-desktop` in the SDK's User-Agent) |
 | Tool calls between turns | the same process | the same process |
 | Next message of a conversation | a new process resumes the transcript | the same process continues |
-| System prompt | the client's | Claude Code's own, then the client's; `--system-prompt client` gives the client's only |
+| System prompt | the client's | Claude Code's own, then a generic client prompt (a client that already sends Claude Code's official prompt is used once); `--system-prompt client` gives the client's only |
 | Sandbox on Linux | yes | yes (the SDK host and all its sessions run in one bwrap sandbox) |
 | `/usage` | the subscription's usage windows | the subscription's usage windows |
 

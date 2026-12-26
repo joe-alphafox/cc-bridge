@@ -649,6 +649,26 @@ func TestSDK_ClaudeCodeSystemPrompt(t *testing.T) {
 	}
 }
 
+// A Claude Code client already sends Claude Code's official system prompt.
+// The SDK's claude_code preset must not add the same prompt a second time.
+func TestSDK_ClaudeCodeClientPromptIsNotDuplicated(t *testing.T) {
+	b := newSDKBridge(t)
+	c := b.chat(t)
+	c.system = "x-anthropic-billing-header: cc_version=2.1.358; cc_entrypoint=cli; cch=abc;\n\n" +
+		"You are Claude Code, Anthropic's official CLI for Claude.\n\nCLIENT PROMPT TAIL MARKER"
+	c.say("hello")
+	s := b.api.want(t, 1)[0].system()
+	if n := strings.Count(s, "You are Claude Code"); n != 1 {
+		t.Errorf("Claude Code system prompt appears %d times, want the client's once", n)
+	}
+	if !strings.Contains(s, "CLIENT PROMPT TAIL MARKER") {
+		t.Errorf("the client's prompt was dropped: %q", s)
+	}
+	if strings.Contains(s, "running within the Claude Agent SDK") {
+		t.Errorf("the SDK preset was added on top of the client's Claude Code prompt: %q", s)
+	}
+}
+
 // --system-prompt client switches back to the client's prompt only.
 func TestSDK_ClientSystemPromptOnly(t *testing.T) {
 	b := newSDKBridge(t, func(c *Config) { c.SDK.SystemPrompt = systemPromptClient })

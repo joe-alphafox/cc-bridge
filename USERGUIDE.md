@@ -138,7 +138,7 @@ You should see:
 | `--max-concurrency` | `8` | Maximum number of Claude CLI processes at once; extra requests wait |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
 | `--backend` | `cli` | How Claude Code runs: `cli` or `sdk` (see [SDK backend](README.md#sdk-backend)) |
-| `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` (Claude Code's own prompt, then the client's; default) or `client` (the client's only). The CLI backend always uses the client's |
+| `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` (Claude Code's own prompt, then a generic client prompt; default), or `client` (the client's only). A client that already sends Claude Code's official prompt uses that prompt once. The CLI backend always uses the client's |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
 ### Environment Variables
@@ -180,7 +180,7 @@ Environment variables are used as fallbacks when flags are not provided.
 
 `--backend sdk` runs Claude Code through the official Claude Agent SDK instead of `claude -p`; the API is the same. Log in with the Claude Code CLI first (as above). The SDK sessions use the same subscription login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. No Anthropic API key is used; if the Claude Code login is an API key rather than a subscription, the session is refused. Both backends run the machine's Claude Code CLI (`CLAUDE_CLI_PATH`, else `claude` on PATH, then `~/.local/bin/claude` and the other usual install directories — the same search Cindy does); the SDK's bundled CLI is never used.
 
-- **System prompt:** by default Claude Code's own system prompt is kept and the client's is appended (`--system-prompt claude_code`); `--system-prompt client` gives the client's only, as the CLI backend always does.
+- **System prompt:** by default Claude Code's own system prompt is kept and a generic client prompt is appended (`--system-prompt claude_code`); a client that already sends Claude Code's official prompt uses that prompt once, without a second copy. `--system-prompt client` gives the client's only, as the CLI backend always does.
 - **Conversation:** the next user message goes to the same Claude Code process, as do tool results; an edited history or changed settings gets a new process (from the transcript).
 - **Requirements:** Node 20+, `make sdk-host` (or `./install.sh --backend sdk`, which installs Node when needed and manages `sdk-host`) and, on Linux, bubblewrap (the SDK backend uses the same bwrap sandbox as the CLI backend: the SDK host and all its sessions share one neutral namespace — `/work`, `/home/user`, hostname `bridge`). `CC_BRIDGE_SANDBOX=off` is only for development without bubblewrap.
 - **Subscription token:** a long-lived token from `claude setup-token` can be given instead of the config-dir login via `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` can be passed the same way to use another endpoint.

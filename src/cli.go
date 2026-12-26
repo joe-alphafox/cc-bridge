@@ -81,8 +81,12 @@ type runSpec struct {
 	// default, which omits the thinking text).
 	ThinkingDisplay string
 	System          string
-	Schema          map[string]interface{} // structured output schema, nil for none
-	MaxTokens       int
+	// ClientClaudeCode is true when the incoming system prompt is already
+	// Claude Code's own. In SDK claude_code mode, that prompt is used alone
+	// instead of adding the same official prompt a second time.
+	ClientClaudeCode bool
+	Schema           map[string]interface{} // structured output schema, nil for none
+	MaxTokens        int
 	// Stdin is the user message (a stream-json line) sent after the
 	// initialize request. Empty when Continue is set.
 	Stdin []byte

@@ -343,6 +343,22 @@ func TestWithRelayNotice_StartsWithMarker(t *testing.T) {
 	}
 }
 
+func TestHasClaudeCodeSystemPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name, system string
+		want         bool
+	}{
+		{"official prompt", "x-anthropic-billing-header: cc_version=2.1.358; cc_entrypoint=cli;\n\nYou are Claude Code, Anthropic's official CLI for Claude.", true},
+		{"attribution header", "x-anthropic-billing-header: cc_version=2.1.358; cc_entrypoint=cli;", true},
+		{"generic client", "You are a helpful assistant.", false},
+		{"phrase inside a sentence", "Do not claim You are Claude Code.", false},
+	} {
+		if got := hasClaudeCodeSystemPrompt(tc.system); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A system prompt far over Linux's 128 KiB limit for a single argument
 // ("argument list too long") reaches the CLI whole, in the initialize request.
 func TestMessages_LargeSystemPrompt(t *testing.T) {

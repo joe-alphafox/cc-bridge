@@ -217,10 +217,21 @@ func (b *sdkBackend) spec(cfg Config, spec runSpec) sdkSpec {
 		Model: spec.Model, Cwd: cwd, Env: b.sessionEnv(cfg, cliEnv(spec)), Executable: b.executable(),
 		// Claude Code adds its own x-anthropic-billing-header line.
 		System:     strings.TrimSpace(strings.TrimPrefix(spec.System, relayMarker)),
-		SystemMode: b.SystemPrompt, Effort: spec.Effort, ThinkingDisplay: spec.ThinkingDisplay,
+		SystemMode: b.systemPromptMode(spec), Effort: spec.Effort, ThinkingDisplay: spec.ThinkingDisplay,
 		Schema: spec.Schema, Resume: b.mapPath(spec.Resume), Persist: spec.Persist,
 		Tools: spec.ClientTools, BuiltinTools: spec.BuiltinTools, Message: bytes.TrimSpace(spec.Stdin),
 	}
+}
+
+// systemPromptMode is the SDK prompt mode for this request. A Claude Code
+// client already sends the official prompt; adding the claude_code preset
+// would repeat that prompt. Generic API clients still get the Cindy-like
+// preset with their system prompt appended.
+func (b *sdkBackend) systemPromptMode(spec runSpec) string {
+	if b.SystemPrompt == systemPromptClaudeCode && spec.ClientClaudeCode {
+		return systemPromptClient
+	}
+	return b.SystemPrompt
 }
 
 // executable is the Claude Code CLI as the session sees it: the machine CLI

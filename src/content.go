@@ -203,6 +203,22 @@ const relayNotice = "<relay_notice>This conversation is relayed from a remote cl
 // the whole history to the cache on every new user prompt.
 const relayMarker = "x-anthropic-billing-header:"
 
+// hasClaudeCodeSystemPrompt reports whether the client already sent Claude
+// Code's own system prompt. The SDK backend's claude_code preset would add a
+// second copy of it, so those requests use the client's prompt alone.
+func hasClaudeCodeSystemPrompt(system string) bool {
+	for _, line := range strings.Split(system, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "You are Claude Code") {
+			return true
+		}
+		if strings.HasPrefix(line, relayMarker) && strings.Contains(line, "cc_version=") {
+			return true
+		}
+	}
+	return false
+}
+
 // withRelayNotice returns the system prompt sent to the CLI.
 func withRelayNotice(system string) string {
 	lines := strings.Split(system, "\n")
