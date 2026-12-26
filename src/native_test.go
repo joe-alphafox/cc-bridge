@@ -388,6 +388,29 @@ func TestSelfCheck(t *testing.T) {
 	}
 }
 
+func TestSelfCheck_SDKChecksCLIFlags(t *testing.T) {
+	help := strings.ReplaceAll(strings.Join(requiredCLIFlags, "\n"), "--permission-prompt-tool", "")
+	script := filepath.Join(t.TempDir(), "claude")
+	body := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+--version) echo '9.9.9 (Claude Code)' ;;
+--help) cat <<'H'
+%s
+H
+;;
+--thinking-display) echo "error: option '--thinking-display <display>' argument '$2' is invalid. Allowed choices are summarized, omitted, highlights." >&2; exit 1;;
+auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+esac
+`, help)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newServer(Config{CLIPath: script, WorkDir: t.TempDir(), SDK: &sdkBackend{Executable: script}})
+	if _, err := srv.selfCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "--permission-prompt-tool") {
+		t.Errorf("SDK selfCheck missed a required CLI flag: %v", err)
+	}
+}
+
 func TestThinkingDisplay(t *testing.T) {
 	for _, c := range []struct {
 		thinking *ThinkingConfig

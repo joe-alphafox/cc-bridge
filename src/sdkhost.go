@@ -267,6 +267,14 @@ func (b *sdkBackend) open(ctx context.Context, cfg Config, op string, spec sdkSp
 	if strings.TrimSpace(spec.Executable) == "" {
 		return nil, errors.New("the SDK backend needs the machine's Claude Code CLI (CLAUDE_CLI_PATH)")
 	}
+	// The CLI path recreates the work directory before every start because
+	// Linux cleans temp directories on a schedule. The sandbox uses its own
+	// /work mount, but without it the SDK process gets the host path as cwd.
+	if b.Sandbox == nil && cfg.WorkDir != "" {
+		if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
+			return nil, newAPIError(500, "api_error", fmt.Sprintf("failed to prepare work directory %s: %v", cfg.WorkDir, err))
+		}
+	}
 	proc, err := b.host()
 	if err != nil {
 		log.Printf("SDK host unavailable: %v", err)

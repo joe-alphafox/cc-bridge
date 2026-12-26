@@ -30,6 +30,27 @@ func TestSDK_SelfCheckChecksLogin(t *testing.T) {
 	}
 }
 
+func TestSDK_SelfCheckRejectsAPIKeyLogin(t *testing.T) {
+	b := newSDKBridge(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-test")
+	if _, err := b.srv.selfCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "subscription login") {
+		t.Fatalf("selfCheck with an API-key login = %v, want a subscription-login error", err)
+	}
+}
+
+func TestSDK_RecreatesWorkDir(t *testing.T) {
+	b := newSDKBridge(t)
+	if err := os.RemoveAll(b.srv.cfg.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := replyText(b.chat(t).say("hello")); got != "reply 1" {
+		t.Fatalf("reply = %q, want reply 1", got)
+	}
+	b.api.want(t, 1)
+}
+
 // These tests run the real Claude Agent SDK and Claude Code against a local
 // stand-in for the Messages API, so they need no account and cost nothing.
 // Run with: make test-sdk
@@ -990,6 +1011,24 @@ func TestSDK_StructuredOutput(t *testing.T) {
 	}
 	if st := b.srv.residents.stats(); st.Kept != 0 {
 		t.Errorf("resident stats = %+v, want no session kept", st)
+	}
+}
+
+func TestSDK_LargeStructuredOutputSchema(t *testing.T) {
+	wrapper := filepath.Join(t.TempDir(), "claude")
+	script := "#!/bin/sh\nfor arg do\n  if [ ${#arg} -gt 131000 ]; then echo 'argument too long' >&2; exit 2; fi\ndone\nexec \"$SDK_PARITY_REAL_CLI\" \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SDK_PARITY_REAL_CLI", sdkBundledCLI(t))
+	b := newSDKBridge(t, func(c *Config) { c.SDK.Executable = wrapper })
+	description := strings.Repeat("x", 140<<10)
+	format := map[string]interface{}{"format": map[string]interface{}{"type": "json_schema", "schema": map[string]interface{}{
+		"type": "object", "properties": map[string]interface{}{"city": map[string]interface{}{"type": "string", "description": description}}}}}
+	msg := decodeMessage(t, postJSON(t, b.Server, map[string]interface{}{"model": "claude-opus-5-5", "max_tokens": 100,
+		"messages": userMsg("STRUCTURED: a city in France"), "output_config": format}))
+	if !jsonEqual(replyText(msg), `{"city":"Paris"}`) || msg.StopReason != "end_turn" {
+		t.Errorf("reply = %+v", msg)
 	}
 }
 
