@@ -69,7 +69,7 @@ func fakeSDKHost(keySource string) {
 			Spec    struct{ Message json.RawMessage }
 		}
 		json.Unmarshal(raw, &c)
-		if _, open := turns[c.ID]; !open && c.Op != "open" {
+		if _, open := turns[c.ID]; !open && c.Op != "open" && c.Op != "usage" {
 			continue
 		}
 		switch c.Op {
@@ -79,6 +79,26 @@ func fakeSDKHost(keySource string) {
 			answer(c.ID, c.Spec.Message)
 		case "user":
 			answer(c.ID, c.Message)
+		case "usage":
+			line(c.ID, map[string]interface{}{
+				"type": "control_response",
+				"response": map[string]interface{}{
+					"subtype":    "success",
+					"request_id": "ccbridge_usage",
+					"response": map[string]interface{}{
+						"subscription_type":     "team",
+						"rate_limits_available": true,
+						"rate_limits": map[string]interface{}{
+							"five_hour": map[string]interface{}{
+								"utilization": 42,
+								"resets_at":   "2026-12-08T07:09:59+00:00",
+							},
+							"account_email": "someone@example.com",
+						},
+					},
+				},
+			})
+			out.Encode(map[string]interface{}{"id": c.ID, "closed": true})
 		case "close":
 			delete(turns, c.ID)
 			out.Encode(map[string]interface{}{"id": c.ID, "closed": true})

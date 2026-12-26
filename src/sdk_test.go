@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -851,8 +852,20 @@ func TestSDK_ModelsAndUsage(t *testing.T) {
 	if resp.StatusCode != 200 || len(list.Data) == 0 || !strings.HasPrefix(list.Data[0].ID, "claude-") {
 		t.Errorf("status = %d, models = %+v", resp.StatusCode, list.Data)
 	}
-	if resp, err = http.Get(b.URL + "/usage"); err != nil || resp.StatusCode != 404 {
-		t.Errorf("/usage: %v %v", resp.StatusCode, err)
+	resp, err = http.Get(b.URL + "/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Errorf("/usage: %d %s", resp.StatusCode, body)
+	}
+	var usage struct {
+		RateLimits map[string]json.RawMessage `json:"rate_limits"`
+	}
+	if err := json.Unmarshal(body, &usage); err != nil || usage.RateLimits == nil {
+		t.Errorf("/usage: %s (%v)", body, err)
 	}
 	b.api.want(t, 0)
 }

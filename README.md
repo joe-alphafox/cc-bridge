@@ -398,7 +398,7 @@ Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does
 | Next message of a conversation | a new process resumes the transcript | the same process continues |
 | System prompt | the client's | Claude Code's own, then the client's; `--system-prompt client` gives the client's only |
 | Sandbox on Linux | yes | yes (the SDK host and all its sessions run in one bwrap sandbox) |
-| `/usage` | the subscription's usage windows | `404` |
+| `/usage` | the subscription's usage windows | the subscription's usage windows |
 
 A conversation continues in its process only when the request's history is exactly what that process holds and the system prompt, tools, `max_tokens` and effort are the same. Edited conversations and changed settings get a new process, so a client never sees another history than the one it sent. The machine's Claude Code settings and `CLAUDE.md` files are not used (`settingSources` is off). The memory section of Claude Code's prompt is left out, because it would have the model write files to the bridge machine's paths with the client's tools.
 
