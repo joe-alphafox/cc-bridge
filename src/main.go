@@ -26,7 +26,7 @@ func main() {
 	maxConcFlag := flag.Int("max-concurrency", 0, "Maximum concurrent Claude CLI processes (default: 8, env CC_BRIDGE_MAX_CONCURRENCY)")
 	sandboxFlag := flag.String("sandbox", "", "Run each Claude CLI process in a sandbox: bwrap (bubblewrap, Linux) or off (default: bwrap on Linux, off elsewhere; env CC_BRIDGE_SANDBOX)")
 	backendFlag := flag.String("backend", "", "How to run Claude Code: cli (default; the Claude CLI) or sdk (the Claude Agent SDK); both use the machine's subscription login (env CC_BRIDGE_BACKEND)")
-	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: claude_code (default; Claude Code's own system prompt, then the client's) or client (only the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
+	systemPromptFlag := flag.String("system-prompt", "", "SDK backend: claude_code (default; Claude Code's own prompt plus a generic client prompt, but a client's Claude Code prompt is used once) or client (only the client's; env CC_BRIDGE_SYSTEM_PROMPT)")
 	checkFlag := flag.Bool("check", false, "Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
