@@ -257,6 +257,12 @@ func (b *sdkBackend) initialize(ctx context.Context, cfg Config) (*cliProcess, e
 	return b.open(ctx, cfg, "init", b.spec(cfg, runSpec{}))
 }
 
+// usage opens a session that only reports the subscription's usage windows
+// through the Agent SDK. No model call is made.
+func (b *sdkBackend) usage(ctx context.Context, cfg Config) (*cliProcess, error) {
+	return b.open(ctx, cfg, "usage", b.spec(cfg, runSpec{}))
+}
+
 func (b *sdkBackend) open(ctx context.Context, cfg Config, op string, spec sdkSpec) (*cliProcess, error) {
 	if strings.TrimSpace(spec.Executable) == "" {
 		return nil, errors.New("the SDK backend needs the machine's Claude Code CLI (CLAUDE_CLI_PATH)")

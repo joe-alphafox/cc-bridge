@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// Subscription usage. GET /usage asks the CLI for the account's rate-limit
-// windows (the SDK get_usage control request; no model call), and every
+// Subscription usage. GET /usage asks the CLI or SDK host for the account's
+// rate-limit windows (the get_usage request; no model call), and every
 // request's rate_limit_event lines are remembered. A rejected window gives
 // 429 errors a Retry-After.
 
@@ -117,7 +117,13 @@ func formatUnix(t int64) string {
 func fetchCLIUsage(ctx context.Context, cfg Config) (map[string]interface{}, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	p, err := startProcess(ctx, cfg, append([]string{"-p"}, baseCLIArgs()...), nil, []byte(usageRequest), false)
+	var p *cliProcess
+	var err error
+	if cfg.SDK != nil {
+		p, err = cfg.SDK.usage(ctx, cfg)
+	} else {
+		p, err = startProcess(ctx, cfg, append([]string{"-p"}, baseCLIArgs()...), nil, []byte(usageRequest), false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -178,11 +184,6 @@ func fetchCLIUsage(ctx context.Context, cfg Config) (map[string]interface{}, err
 func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErrorResponse(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
-		return
-	}
-	if s.cfg.SDK != nil {
-		// The SDK's usage API is experimental and not mapped here yet.
-		writeErrorResponse(w, http.StatusNotFound, "not_found_error", "The SDK backend does not serve /usage yet")
 		return
 	}
 	u := s.usage

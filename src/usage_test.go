@@ -124,6 +124,36 @@ func TestHandleUsage(t *testing.T) {
 	}
 }
 
+func TestSDKHandleUsage(t *testing.T) {
+	f := newFakeSDK(t, "none")
+	resp, err := http.Get(f.srv.URL + "/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		SubscriptionType    string                     `json:"subscription_type"`
+		RateLimitsAvailable bool                       `json:"rate_limits_available"`
+		RateLimits          map[string]json.RawMessage `json:"rate_limits"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.SubscriptionType != "team" || !out.RateLimitsAvailable || out.RateLimits["five_hour"] == nil {
+		t.Errorf("unexpected /usage: %s", body)
+	}
+	if _, ok := out.RateLimits["seven_day"]; ok {
+		t.Errorf("a missing weekly window must stay omitted: %s", body)
+	}
+	if strings.Contains(string(body), "account_email") || strings.Contains(string(body), "someone@example.com") {
+		t.Errorf("account details leaked: %s", body)
+	}
+}
+
 func TestFoldSystemMessages(t *testing.T) {
 	in := []Message{
 		{Role: "system", Content: "first"},

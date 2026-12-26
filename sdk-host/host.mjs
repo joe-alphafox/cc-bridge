@@ -8,6 +8,7 @@
 //   {op:"results", id, results}   tool results by tool_use ID, as MCP results
 //   {op:"close", id}              kill the session's Claude Code process
 //   {op:"init", id, spec}         report the initialize response, then close
+//   {op:"usage", id, spec}        report the account's usage windows, then close
 //
 // and reads from stdout {id, line} for every SDK message, and one final
 // {id, closed:true, error?, stderr?} per session.
@@ -172,6 +173,33 @@ function open(id, spec) {
   return session;
 }
 
+// usage asks the SDK for the same structured /usage data as the CLI backend,
+// without a model call. The bridge filters it and sends the usual CLI-shaped
+// control response to its clients.
+async function reportUsage(id, spec) {
+  let session = null;
+  let error;
+  try {
+    session = open(id, spec);
+    const response = await session.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+    send({
+      id,
+      line: {
+        type: 'control_response',
+        response: { subtype: 'success', request_id: 'ccbridge_usage', response },
+      },
+    });
+  } catch (e) {
+    error = String(e?.message ?? e);
+  }
+  const current = session ?? sessions.get(id) ?? null;
+  if (current) {
+    close(current);
+    sessions.delete(id);
+  }
+  send({ id, closed: true, error, stderr: current?.stderr || undefined });
+}
+
 async function pump(id, session) {
   let error;
   try {
@@ -213,6 +241,10 @@ async function reportInit(id, session) {
 }
 
 function handle({ op, id, spec, message, results }) {
+  if (op === 'usage') {
+    reportUsage(id, spec);
+    return;
+  }
   if (op === 'open' || op === 'init') {
     let session;
     try {
