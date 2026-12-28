@@ -271,8 +271,14 @@ type sdkBridge struct {
 // SDK tests point the host at it explicitly so the suite does not depend on
 // the machine's CLI; the bridge itself always uses the machine's CLI
 // (resolveClaudeCLI), never this one.
+//
+// CC_BRIDGE_TEST_CLI runs the suite on another CLI, e.g. the version a
+// machine has: behaviour can differ from the bundled one.
 func sdkBundledCLI(t *testing.T) string {
 	t.Helper()
+	if p := os.Getenv("CC_BRIDGE_TEST_CLI"); p != "" {
+		return p
+	}
 	bin, _ := filepath.Glob("../sdk-host/node_modules/@anthropic-ai/claude-agent-sdk-*/claude")
 	for _, p := range bin {
 		if !strings.Contains(p, "musl") {
@@ -991,6 +997,63 @@ func TestSDK_LateToolResults(t *testing.T) {
 	}
 	if reqs[2].session() != reqs[1].session() {
 		t.Error("the conversation did not become resident after the results")
+	}
+}
+
+// Tool results answered by a new process must not come with Claude Code's
+// notice that the model has no tools: the model then ends its turn instead
+// of reading on. Text next to the results (a hook's, or a system message of
+// the client) is what usually keeps them from a parked process.
+func TestSDK_ContinuedTurnKeepsItsTools(t *testing.T) {
+	hook := map[string]interface{}{"type": "text", "text": "HOOK TEXT"}
+	for name, tc := range map[string]struct {
+		mod   func(*Config)
+		extra []interface{}
+	}{
+		"transcript, text next to the results": {func(*Config) {}, []interface{}{hook}},
+		"transcript, process gone":             {func(c *Config) { c.ParkMax = 0 }, nil},
+		"session file":                         {func(c *Config) { c.ParkMax, c.TranscriptMax = 0, 0 }, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newSDKBridge(t, tc.mod)
+			c := b.chat(t, readTool)
+			calls := c.say("please USE_TOOLS")
+			if got := replyText(c.say(append(toolResults(calls), tc.extra...))); got != "reply 2" {
+				t.Fatalf("reply = %q", got)
+			}
+			if st := b.srv.parks.stats(); st.Resumed != 0 {
+				t.Fatalf("park stats = %+v, want a new process", st)
+			}
+			req := b.api.want(t, 2)[1]
+			if len(req.body.Tools) != 1 || req.body.Tools[0]["name"] != "Read" {
+				t.Errorf("tools = %v, want Read once", req.body.Tools)
+			}
+			if strings.Contains(req.raw, "You have no tools") {
+				t.Errorf("the model was told it has no tools: %s", req.raw)
+			}
+		})
+	}
+}
+
+// The bundled CLI may not have the notice above, so check its cause too: the
+// client's tool server is named on Claude Code's command line.
+func TestSDK_DeclaresClientToolsAtStart(t *testing.T) {
+	b := newSDKBridge(t)
+	args := func() string {
+		var out string
+		for _, pid := range claudeProcesses(t, b.srv.cfg.SDK.proc.cmd.Process.Pid) {
+			data, _ := exec.Command("ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+			out += string(data)
+		}
+		return out
+	}
+	b.chat(t).say("no tools")
+	if got := args(); got == "" || strings.Contains(got, "--mcp-config") {
+		t.Errorf("without client tools: %q", got)
+	}
+	b.chat(t, readTool).say("with tools")
+	if got := args(); !strings.Contains(got, `{"mcpServers":{"client":{"type":"sdk","name":"client"}}}`) {
+		t.Errorf("with client tools: %q", got)
 	}
 }
 

@@ -166,6 +166,15 @@ function sessionOptions(session, spec) {
   if (spec.schema) options.outputFormat = { type: 'json_schema', schema: spec.schema };
   if (spec.resume) options.resume = spec.resume;
   if (clientTools) {
+    // The SDK names its in-process servers only in the initialize request.
+    // Claude Code (seen with 2.1.358) re-runs an interrupted turn (tool
+    // results in a resumed session) before it has their tools, and tells the
+    // model "You have no tools that can run commands or read or write files",
+    // although the request carries them. Declared at start, as the CLI
+    // backend does, the server's tools are there for that turn.
+    options.extraArgs['mcp-config'] = JSON.stringify({
+      mcpServers: { [CLIENT_SERVER]: { type: 'sdk', name: CLIENT_SERVER } },
+    });
     options.mcpServers = {
       [CLIENT_SERVER]: { type: 'sdk', name: CLIENT_SERVER, instance: clientToolServer(clientTools, session.results) },
     };
