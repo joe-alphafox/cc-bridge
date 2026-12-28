@@ -18,6 +18,7 @@
 
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { Transform } from 'node:stream';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -122,6 +123,46 @@ function withoutJSONSchemaArgument(args) {
   return filtered;
 }
 
+// Stop reasons after which Claude Code goes on by itself, with another API
+// request, while the bridge's reply ends there.
+const CUT_OFF = ['max_tokens', 'model_context_window_exceeded'];
+const CUT_OFF_LINE_MAX = 64 * 1024; // a message_delta line is far smaller
+
+function isCutOff(line) {
+  if (!line.includes('"message_delta"') || !CUT_OFF.some((r) => line.includes(`"${r}"`))) return false;
+  try {
+    const { type, event } = JSON.parse(line);
+    return type === 'stream_event' && event?.type === 'message_delta' && CUT_OFF.includes(event.delta?.stop_reason);
+  } catch {
+    return false;
+  }
+}
+
+// watchCutOff passes Claude Code's output on and calls stop as soon as it
+// says that the reply was cut off. Waiting for the bridge to read that line
+// and send a close command leaves Claude Code time to send its next request.
+function watchCutOff(stop) {
+  let parts = []; // the line being received; null once it is too long
+  let size = 0;
+  return new Transform({
+    transform(chunk, _encoding, done) {
+      let start = 0;
+      for (let end; (end = chunk.indexOf(10, start)) >= 0; start = end + 1) {
+        if (parts && size + end - start <= CUT_OFF_LINE_MAX) {
+          parts.push(chunk.subarray(start, end));
+          if (isCutOff(Buffer.concat(parts).toString())) stop();
+        }
+        parts = [];
+        size = 0;
+      }
+      size += chunk.length - start;
+      if (size > CUT_OFF_LINE_MAX) parts = null;
+      else parts?.push(chunk.subarray(start));
+      done(null, chunk);
+    },
+  });
+}
+
 function sessionOptions(session, spec) {
   // Always the machine's Claude Code CLI (the bridge resolves it and passes
   // its path). Never the copy bundled with the Agent SDK: Cindy runs the
@@ -157,6 +198,9 @@ function sessionOptions(session, spec) {
       const child = spawn(command, withoutJSONSchemaArgument(args), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.stderr.on('data', (data) => options.stderr(String(data)));
       session.child = child;
+      // A web search may need the request that follows: src/websearch.go
+      // decides when it ends.
+      if (!spec.builtinTools?.length) child.stdout = child.stdout.pipe(watchCutOff(() => child.kill('SIGKILL')));
       if (session.closed) child.kill('SIGKILL');
       return child;
     },

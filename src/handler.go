@@ -774,6 +774,12 @@ func (s *server) drive(ctx context.Context, p *cliProcess, opts relayOptions, si
 			if !ended {
 				continue
 			}
+			if cutOffStop[rl.stopReason] {
+				// Before the end of the reply is written: a slow client must
+				// not give the CLI time for its next request. Nothing reuses
+				// the process or its transcript after such a reply.
+				p.kill()
+			}
 			if rl.sawClientTool {
 				// The model called a client tool natively; hand it over.
 				// The CLI waits for permission to run it: park it until the

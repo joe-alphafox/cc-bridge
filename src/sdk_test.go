@@ -123,9 +123,11 @@ func (u upstreamRequest) session() string {
 //
 //	USE_TOOLS   two parallel calls of the first tool
 //	MAX_TOKENS  a reply cut off by max_tokens
+//	WINDOW_FULL a reply cut off by the context window
 //	SLOW        a reply that pauses after its first text
 //	STATUS_n    HTTP status n
 //	SEARCH      a call of Claude Code's WebSearch tool, then the search
+//	CUT_SEARCH  the same, then a reply cut off while thinking, then text
 //	STRUCTURED  a call of the StructuredOutput tool with {"city":"Paris"}
 //	otherwise   the text "reply <n>"
 type upstream struct {
@@ -201,6 +203,14 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 		send("content_block_stop", `{"type":"content_block_stop","index":0}`)
 		send("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","title":"Go","url":"https://go.dev","encrypted_content":"x","page_age":null}]}}`)
 		send("content_block_stop", `{"type":"content_block_stop","index":1}`)
+	case tool == "WebSearch" && n == 3 && strings.Contains(req.raw, "CUT_SEARCH"):
+		send("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`)
+		send("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}`)
+		send("content_block_stop", `{"type":"content_block_stop","index":0}`)
+		stop = "max_tokens"
+	case tool == "WebSearch" && n == 4 && strings.Contains(req.raw, "CUT_SEARCH"):
+		text("reply 4")
+		send("content_block_stop", `{"type":"content_block_stop","index":0}`)
 	case tool == "WebSearch" && !strings.Contains(last, "tool_result"):
 		call(fmt.Sprintf("toolu_up%d", n), tool, `{"query":"go"}`)
 		stop = "tool_use"
@@ -226,6 +236,8 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		if strings.Contains(last, "MAX_TOKENS") {
 			stop = "max_tokens"
+		} else if strings.Contains(last, "WINDOW_FULL") {
+			stop = "model_context_window_exceeded"
 		}
 		text(fmt.Sprintf("reply %d", n))
 		send("content_block_stop", `{"type":"content_block_stop","index":0}`)
@@ -736,6 +748,76 @@ func TestSDK_StopsAtMaxTokens(t *testing.T) {
 	}
 }
 
+// slowSink is a client that takes a second to read the end of a reply.
+type slowSink struct{ eventSink }
+
+func (s slowSink) send(event string, p map[string]interface{}) error {
+	if event == "message_delta" {
+		time.Sleep(time.Second)
+	}
+	return s.eventSink.send(event, p)
+}
+
+// After a cut-off reply Claude Code asks the API to go on. It must be stopped
+// before that, however long the client takes to read the reply's end.
+func TestSDK_CutOffReplyMakesNoSecondRequest(t *testing.T) {
+	cliBackend := func(c *Config) { c.CLIPath, c.SDK = c.SDK.Executable, nil }
+	for name, mods := range map[string][]func(*Config){"sdk": nil, "cli": {cliBackend}} {
+		for _, reason := range []string{"max_tokens", "model_context_window_exceeded"} {
+			for _, schema := range []map[string]interface{}{nil, {"type": "object"}} {
+				t.Run(fmt.Sprintf("%s %s schema=%v", name, reason, schema != nil), func(t *testing.T) {
+					b := newSDKBridge(t, mods...)
+					prompt := map[string]string{"max_tokens": "MAX_TOKENS", "model_context_window_exceeded": "WINDOW_FULL"}[reason]
+					stdin, err := buildStdinMessage([]map[string]interface{}{{"type": "text", "text": prompt}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					p, err := startCLI(b.srv.cfg, runSpec{Model: "claude-opus-5-5", System: "S", Stdin: stdin, Schema: schema})
+					if err != nil {
+						t.Fatal(err)
+					}
+					col := newCollector()
+					if _, err := b.srv.drive(context.Background(), p, relayOptions{schemaMode: schema != nil}, slowSink{col}, nil); err != nil {
+						t.Fatal(err)
+					}
+					if got := col.response().StopReason; got != reason {
+						t.Errorf("stop_reason = %q, want %q", got, reason)
+					}
+					b.api.want(t, 1)
+				})
+			}
+		}
+	}
+}
+
+// The SDK host stops Claude Code by itself: a busy bridge may read the end of
+// the reply late.
+func TestSDK_HostStopsACutOffReply(t *testing.T) {
+	b := newSDKBridge(t)
+	stdin, err := buildStdinMessage([]map[string]interface{}{{"type": "text", "text": "MAX_TOKENS"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := startCLI(b.srv.cfg, runSpec{Model: "claude-opus-5-5", System: "S", Stdin: stdin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.stop()
+	select {
+	case <-p.sdk.done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the session goes on after a cut-off reply")
+	}
+	var all string
+	for _, line := range p.sdk.pending() {
+		all += string(line) + "\n"
+	}
+	if !strings.Contains(all, "reply 1") || !strings.Contains(all, `"stop_reason":"max_tokens"`) {
+		t.Errorf("the reply is incomplete: %s", all)
+	}
+	b.api.want(t, 1)
+}
+
 func TestSDK_ClientDisconnects(t *testing.T) {
 	b := newSDKBridge(t)
 	c := b.chat(t, readTool)
@@ -1072,6 +1154,17 @@ func TestSDK_TimeoutIsPerTurn(t *testing.T) {
 	if resp.StatusCode != http.StatusGatewayTimeout || time.Since(start) > 12*time.Second {
 		t.Errorf("status = %d after %s, want 504", resp.StatusCode, time.Since(start))
 	}
+}
+
+// A web search whose answer was cut off before any text lets Claude Code go
+// on: that request brings the answer.
+func TestSDK_WebSearchGoesOnAfterACutOffWithoutText(t *testing.T) {
+	b := newSDKBridge(t)
+	msg := b.chat(t, map[string]interface{}{"type": "web_search_20250305", "name": "web_search"}).say("CUT_SEARCH for go")
+	if got := replyText(msg); got != "reply 4" {
+		t.Errorf("reply = %q, want reply 4", got)
+	}
+	b.api.want(t, 4)
 }
 
 func TestSDK_WebSearch(t *testing.T) {
