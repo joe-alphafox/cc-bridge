@@ -92,6 +92,10 @@ func (r *relay) reset(sink eventSink) {
 // pause_turn are not (the CLI or the client continues).
 var finalStop = map[string]bool{"end_turn": true, "max_tokens": true, "stop_sequence": true, "refusal": true, "model_context_window_exceeded": true}
 
+// cutOffStop are the final stop reasons after which the CLI goes on by
+// itself, with another API request (CUT_OFF in sdk-host/host.mjs).
+var cutOffStop = map[string]bool{"max_tokens": true, "model_context_window_exceeded": true}
+
 type upstreamEvent struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index"`
@@ -209,7 +213,9 @@ func (r *relay) handle(raw json.RawMessage) (bool, error) {
 		// A final stop reason ends the message here: once the CLI sees
 		// message_stop it may start follow-up requests (e.g. a post-turn
 		// summary), so the caller stops it without waiting for that event.
-		if !r.opts.schemaMode && finalStop[r.stopReason] {
+		// With structured output only a cut-off reply ends here: otherwise the
+		// CLI still has to accept the output.
+		if finalStop[r.stopReason] && (!r.opts.schemaMode || cutOffStop[r.stopReason]) {
 			return true, nil
 		}
 
