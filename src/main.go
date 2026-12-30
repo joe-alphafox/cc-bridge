@@ -188,7 +188,7 @@ func main() {
 	log.Printf("CC Bridge %s starting on %s (max concurrency %d, auth %v)", Version, addr, maxConc, apiKey != "")
 	log.Printf("Debug mode: %v", debugMode)
 	if sdk != nil {
-		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s, CLI %s (system prompt: %s)", sdkEntrypoint, cliPath, sdk.SystemPrompt)
+		log.Printf("Backend: Claude Agent SDK, subscription login, entrypoint %s, CLI %s (system prompt: %s)", claudeDesktopEntrypoint, cliPath, sdk.SystemPrompt)
 		if srv.residents.enabled() {
 			log.Printf("Resident sessions: up to %d wait %v for the next user message", srv.cfg.ResidentMax, srv.residents.ttl)
 		} else {

@@ -30,7 +30,7 @@ func TestSDKSandboxSpecAndEnv(t *testing.T) {
 	env := b.sessionEnv(Config{EnvKeep: []string{"ANTHROPIC_BASE_URL"}}, cliEnv(runSpec{MaxTokens: 100}))
 	for k, want := range map[string]string{
 		"HOME": sandboxHome, "PWD": sandboxWorkDir, "USER": "user", "LOGNAME": "user",
-		"CLAUDE_CONFIG_DIR": sandboxHome + "/.claude", "CLAUDE_CODE_ENTRYPOINT": sdkEntrypoint,
+		"CLAUDE_CONFIG_DIR": sandboxHome + "/.claude", "CLAUDE_CODE_ENTRYPOINT": claudeDesktopEntrypoint,
 		"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "100",
 	} {
 		if env[k] != want {

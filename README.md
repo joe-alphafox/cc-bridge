@@ -334,7 +334,7 @@ Anthropic API
 | `--allow-unauthenticated` | `false` | Allow a non-loopback `--host` without a key |
 | `--max-concurrency` | `8` | Maximum concurrent Claude CLI processes |
 | `--sandbox` | `bwrap` on Linux, `off` elsewhere | CLI sandbox: `bwrap` or `off` (see `CC_BRIDGE_SANDBOX`) |
-| `--backend` | `cli` | How Claude Code runs: `cli` (the Claude CLI) or `sdk` (the Claude Agent SDK); both use the machine's Claude Code subscription login (see [SDK backend](#sdk-backend)) |
+| `--backend` | `cli` | How Claude Code runs: `cli` (the Claude CLI) or `sdk` (the Claude Agent SDK); both use the machine's Claude Code subscription login and identify as Claude Desktop (see [SDK backend](#sdk-backend)) |
 | `--system-prompt` | `claude_code` (SDK) | SDK backend: `claude_code` keeps Claude Code's own system prompt and appends a generic client prompt; when the client already sends Claude Code's official prompt, it uses that prompt once. `client` gives the client's only. The CLI backend always uses the client's |
 | `--check` | | Check that the Claude CLI runs (in the sandbox, if enabled), print the result and exit |
 
@@ -356,7 +356,7 @@ Environment variables are used as fallbacks when flags are not provided.
 | `CC_BRIDGE_SILENCE_TIMEOUT` | `2m` | Longest a CLI may print nothing before its reply starts; then it is killed and the request gets `504 timeout_error` (`0`: no limit) |
 | `CC_BRIDGE_SELFCHECK_INTERVAL` | `1h` | How often the self-check runs (`0`: only at startup); `/health` returns 503 while it fails |
 | `CC_BRIDGE_CACHE_TTL` | `1h` | Prompt cache lifetime the CLI requests: `1h` (survives breaks up to an hour), `5m`, or `auto` (the CLI decides) |
-| `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL` |
+| `CC_BRIDGE_CLI_ENV_KEEP` | none | Comma-separated variables passed to the CLI although the bridge normally removes them (`CLAUDE*`, `ANTHROPIC_*`, `CC_BRIDGE_*`), e.g. `ANTHROPIC_BASE_URL`. The bridge always sets `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, as it does for the SDK backend; keeping this variable cannot change the identity |
 | `CC_BRIDGE_SHUTDOWN_TIMEOUT` | `2m` | On stop or restart, how long running requests may finish |
 | `CC_BRIDGE_PARK_MAX` | `8` | Most Claude CLI processes kept waiting between an agent's tool calls (see Tool Use); `0` turns this off and every step resumes the conversation from a session file. Each waiting CLI is one Claude CLI process (memory, no concurrency slot); when the limit is reached the oldest one is stopped |
 | `CC_BRIDGE_PARK_TTL` | `10m` | How long a waiting CLI keeps waiting for the client's tool results before it is stopped (the next step then resumes from a session file) |
@@ -388,12 +388,12 @@ make build sdk-host        # install the Agent SDK and its Node dependencies (No
 ./install.sh --backend sdk --tunnel none
 ```
 
-Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). The SDK sessions use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify themselves as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. Both backends run the machine's Claude Code CLI — `CLAUDE_CLI_PATH` when set, else `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` (the same search Cindy does on Linux). The SDK backend never falls back to the Claude Code copy bundled with the Agent SDK, so the bridge and Cindy run the same CLI version on a machine. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
+Log in with the Claude Code CLI first (`claude auth login`, as `install.sh` does). Both backends use that login from `~/.claude` (or `CLAUDE_CONFIG_DIR`) and identify Claude Code as Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), as Cindy does. Both run the machine's Claude Code CLI — `CLAUDE_CLI_PATH` when set, else `claude` on PATH, then `~/.local/bin/claude`, `~/.npm-global/bin/claude`, `~/.npm/bin/claude`, `/usr/local/bin/claude`, `/usr/bin/claude` (the same search Cindy does on Linux). The SDK backend never falls back to the Claude Code copy bundled with the Agent SDK, so the bridge and Cindy run the same CLI version on a machine. No API key is read or passed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other non-subscription credentials (API-key helpers, Bedrock/Vertex/Foundry) are stripped even when named in `CC_BRIDGE_CLI_ENV_KEEP`. If the machine's Claude Code login is an API key rather than a subscription, the SDK session is stopped (its init line reports an API-key `apiKeySource`) instead of running as Claude Desktop. A long-lived subscription token from `claude setup-token` can be used instead, through `CC_BRIDGE_CLI_ENV_KEEP=CLAUDE_CODE_OAUTH_TOKEN` (and `ANTHROPIC_BASE_URL` may be passed the same way to use another endpoint).
 
 | | `cli` | `sdk` |
 |---|---|---|
 | Billing | the machine's Claude subscription login | the same login |
-| Identity | `claude -p` | Claude Desktop (`claude-desktop` in the SDK's User-Agent) |
+| Identity | Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) | Claude Desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) |
 | Tool calls between turns | the same process | the same process |
 | Next message of a conversation | a new process resumes the transcript | the same process continues |
 | System prompt | the client's | Claude Code's own, then a generic client prompt (a client that already sends Claude Code's official prompt is used once); `--system-prompt client` gives the client's only |
