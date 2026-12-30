@@ -29,7 +29,7 @@ import (
 //   - Sessions run the machine's Claude Code CLI (resolved like Cindy's, see
 //     resolveClaudeCLI) - never the copy bundled with the SDK - and
 //     authenticate with the machine's subscription login, like the CLI
-//     backend. They identify themselves as Claude Desktop
+//     backend. Both backends identify themselves as Claude Desktop
 //     (CLAUDE_CODE_ENTRYPOINT=claude-desktop). API keys and bearer tokens
 //     never reach a session: this backend is for subscriptions.
 //   - A session stays alive across user turns (resident.go).
@@ -42,10 +42,6 @@ const (
 
 	systemPromptClient     = "client"      // the client's system prompt only
 	systemPromptClaudeCode = "claude_code" // Claude Code's own, the client's appended
-
-	// sdkEntrypoint is what Claude Code reports itself as (in its User-Agent,
-	// for example). Cindy runs the SDK this way; the SDK's default is sdk-ts.
-	sdkEntrypoint = "claude-desktop"
 )
 
 // sdkHostStartTimeout bounds the wait for the host process to load the SDK.
@@ -167,7 +163,7 @@ func (b *sdkBackend) sessionEnv(cfg Config, extra []string) map[string]string {
 	// Like the CLI backend: the machine's Claude Code login. CLAUDE_CONFIG_DIR,
 	// when set, is passed through by cliBaseEnv; otherwise Claude Code uses
 	// ~/.claude. No API key is set, so the subscription login is what gets used.
-	env["CLAUDE_CODE_ENTRYPOINT"] = sdkEntrypoint
+	env["CLAUDE_CODE_ENTRYPOINT"] = claudeDesktopEntrypoint
 	// Claude Code's own system prompt would ask the model to keep memory files
 	// in a directory of this machine, with the client's Write tool.
 	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
